@@ -1,0 +1,2 @@
+*.bat text eol=crlf
+scripts/msg_*.txt text eol=crlf

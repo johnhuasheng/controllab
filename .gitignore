@@ -1,0 +1,10 @@
+node_modules/
+.venv/
+runtime/
+__pycache__/
+.pytest_cache/
+data/
+frontend/node_modules/
+*.tsbuildinfo
+/shots/
+/build/

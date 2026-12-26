@@ -1,0 +1,2 @@
+安装没有完成。请检查网络后重新运行 install.bat，已下载的部分不会丢失。
+国内网络较慢时，可先执行：pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple

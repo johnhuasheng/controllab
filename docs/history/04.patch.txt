@@ -1,0 +1,1559 @@
+commit 5b780396bf55c166607e022336928351ba7b8808
+Date: 2026-12-22T08:19:57+00:00
+
+feat: Windows 便携包、启动脚本与文档，修复图表卸载报错
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GhTnpBpiqFecARdZTaDhE8
+
+---
+ .gitattributes                       |   2 +
+ ARCHITECTURE.md                      |  49 ++++++++++++
+ CLAUDE.md                            |  23 ++++++
+ PROGRESS.md                          |  43 +++++++++++
+ README.md                            |  65 ++++++++++++++++
+ backend/app/core/routh.py            |   2 +-
+ backend/app/examples.py              |   2 +-
+ backend/app/main.py                  |   2 +-
+ backend/app/report.py                |   2 +
+ backend/launcher.py                  | 108 +++++++++++++++++++++++++++
+ backend/requirements-dev.txt         |   1 +
+ backend/requirements.txt             |   1 -
+ backend/tests/test_regress.py        |  27 +++++++
+ docs/使用说明.md                     |  60 +++++++++++++++
+ frontend/README.md                   |  32 --------
+ frontend/e2e/check.mjs               | 139 +++++++++++++++++++++++++++++++++++
+ frontend/e2e/shots.mjs               |  22 ++++++
+ frontend/src/components/Frame.tsx    |   4 +-
+ frontend/src/components/Plot.tsx     |  15 +++-
+ frontend/src/components/Solution.tsx |   4 +-
+ frontend/src/components/ui.tsx       |  14 ++--
+ frontend/src/index.css               |   3 +-
+ frontend/src/lab/engine.ts           |   1 +
+ frontend/src/lab/scenes.ts           |  44 ++++++-----
+ frontend/src/modules/common.tsx      |   4 +-
+ frontend/src/modules/comp.tsx        |   4 +-
+ frontend/src/modules/help.tsx        |   2 +-
+ frontend/src/modules/lab.tsx         |  19 +++--
+ frontend/src/modules/nyquist.tsx     |   2 +-
+ frontend/src/modules/pid.tsx         |  11 +--
+ frontend/src/modules/routh.tsx       |   4 +-
+ frontend/src/modules/tf.tsx          |   4 +-
+ frontend/src/store/project.ts        |   8 +-
+ install.bat                          |  33 +++++++++
+ scripts/build.bat                    |   9 +++
+ scripts/build_portable.py            |  51 +++++++++++++
+ scripts/controllab.ico               | Bin 0 -> 17303 bytes
+ scripts/msg_failed.txt               |   2 +
+ scripts/msg_installing.txt           |   2 +
+ scripts/msg_no_python.txt            |   3 +
+ scripts/msg_not_installed.txt        |   1 +
+ scripts/setup_check.py               |  50 +++++++++++++
+ start.bat                            |  21 ++++++
+ 43 files changed, 801 insertions(+), 94 deletions(-)
+
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..53b9442
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1,2 @@
++*.bat text eol=crlf
++scripts/msg_*.txt text eol=crlf
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+new file mode 100644
+index 0000000..10cbf3d
+--- /dev/null
++++ b/ARCHITECTURE.md
+@@ -0,0 +1,49 @@
++# 架构
++
++```
++浏览器 (React)  ──JSON──  FastAPI (127.0.0.1)  ──  数值内核 / 教学求解 / 报告 / SQLite
++     └─ 3D 实验室：前端 RK4 实时积分
++```
++
++FastAPI 同时托管 `frontend/dist`，因此运行时只有一个进程、一个端口，不需要 Node.js。
++
++## 后端 `backend/app`
++
++| 位置 | 职责 |
++| --- | --- |
++| `core/parser.py` | 自写的词法和递归下降解析器。只识别数字、符号和运算，**不使用 eval/sympify** |
++| `core/poly.py` | 有理系数多项式、重根识别、求根与牛顿修正 |
++| `core/system.py` | 输入规格转为 `System`（开环、闭环、零极点、公式） |
++| `core/timeresp.py` | 时域响应与指标，由部分分式得到解析响应 |
++| `core/rlocus.py` `freq.py` `routh.py` | 根轨迹；伯德与奈奎斯特；劳斯表与参数范围 |
++| `core/pid.py` `compensator.py` | 含饱和、噪声、抗积分饱和的闭环仿真与整定；串联校正 |
++| `core/lab.py` | 3D 对象的线性化与 LQR，SciPy 参考模型 |
++| `teach/*` | 教学模式。每个模块返回步骤列表，数值取自 `core`，不重复计算 |
++| `examples.py` | 36 道例题，解答由 `teach` 现场求解 |
++| `report.py` | Word 报告，LaTeX 转为 Word 原生公式 |
++| `db.py` | SQLite：项目、自动保存、历史快照、收藏 |
++| `launcher.py`（上一级） | 端口选择、单实例判断、打开浏览器、日志 |
++
++约定：API 中无穷大写作 `"inf"`，NaN 写作 `null`。可预期的输入错误返回 422 和中文说明。中间件只接受本机 Host 与 Origin。
++
++## 前端 `frontend/src`
++
++| 位置 | 职责 |
++| --- | --- |
++| `store/project.ts` | 项目状态，撤销重做，外部数据校验 `sanitize()` |
++| `store/ui.ts` | 主题、布局、缩放，保存在 localStorage |
++| `modules/*` | 每个功能一个文件，`Frame` 提供统一布局 |
++| `components/Plot.tsx` | Plotly 封装；`charts` 登记当前图表供导出与报告使用 |
++| `components/Solution.tsx` | 教学步骤 |
++| `lab/engine.ts` | 物理模型、RK4（步长 0.5 ms）和控制器 |
++| `lab/scenes.ts` | Three.js 场景，只读取引擎状态，不含动画脚本 |
++| `lib/export.ts` | PNG、SVG、PDF、CSV 导出 |
++
++字体、公式、图标全部随软件打包，没有 CDN 引用。
++
++## 关键决定
++
++- **理论值与仿真值分开**：二阶欠阻尼公式只用于无零点的标准二阶系统，其余返回“不适用”。
++- **精确有理数**：系数以分数保存，临界增益等结果不受浮点误差影响。
++- **3D 在前端积分**：避免网络往返，`fixtures.json` 用 SciPy DOP853 的结果校验。
++- **便携包**：使用 NuGet 上的官方 Python，加上解压后的 Windows wheel，用户端不执行 pip。
+diff --git a/CLAUDE.md b/CLAUDE.md
+new file mode 100644
+index 0000000..c4c6d96
+--- /dev/null
++++ b/CLAUDE.md
+@@ -0,0 +1,23 @@
++# ControlLab 开发约定
++
++自动控制原理仿真与教学软件，本机离线运行。先读 PROGRESS.md 和 ARCHITECTURE.md。
++
++## 命令（Linux/macOS；Windows 用 `.venv\Scripts\python`）
++
++- 后端环境：`cd backend && python -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt`
++- 启动：`python backend/launcher.py`；开发：`uvicorn app.main:app --port 8765 --reload`，前端 `npm run dev`
++- 测试：`cd backend && .venv/bin/python -m pytest -q -n 4`；`cd frontend && npm test`；`npm run build`（含类型检查）
++- 端到端：用独立的 `CONTROLLAB_DATA` 启动后端，再 `node frontend/e2e/check.mjs`（只测主流程加 `flow`；地址用环境变量 `URL_`）
++- 截图：`node frontend/e2e/shots.mjs 输出目录 宽 高 light|dark sim|teach 模块…`
++- 便携包：`python scripts/build_portable.py 输出目录`
++
++## 必须遵守
++
++- 禁止对用户输入使用 eval、exec、sympify；统一走 `core/parser.py`。
++- 不用随机数或预设曲线代替计算。PID 噪声是用户主动开启的可重复仿真输入，不属于此列。
++- 理论近似与仿真结果分开显示，公式不适用时写“不适用”。
++- 教学步骤的数值必须来自 `core`。改动内核后，对照解析解补测试。
++- 改动 `lab/engine.ts` 的方程时，同步 `core/lab.py`，并重新运行 `scripts/make_lab_fixtures.py`。
++- 界面文案为简体中文，坐标轴带单位。不引用 CDN。
++- `.bat` 保持 CRLF 且只含 ASCII，中文提示放在 `scripts/msg_*.txt`。
++- 运行依赖写入 `requirements.txt`，仅测试使用的写入 `requirements-dev.txt`。
+diff --git a/PROGRESS.md b/PROGRESS.md
+new file mode 100644
+index 0000000..68428fd
+--- /dev/null
++++ b/PROGRESS.md
+@@ -0,0 +1,43 @@
++# 开发进度
++
++版本 1.0.0，2026-12-22
++
++## 已完成
++
++- [x] 传递函数、时域、根轨迹、伯德、奈奎斯特、劳斯、PID、串联校正
++- [x] 3D 实验室：倒立摆、直流电机、弹簧质量阻尼、水箱、球杆
++- [x] 教学解题模式（九个模块），36 道例题
++- [x] 项目、自动保存、撤销重做、历史、收藏
++- [x] PNG、SVG、PDF、CSV、JSON、Word 报告、打印版报告
++- [x] 演示模式、深色主题、快捷键、帮助、手机布局、界面缩放
++- [x] Windows 便携包、安装与启动脚本、中文文档
++
++## 验收记录
++
++| 项目 | 结果 |
++| --- | --- |
++| 后端单元测试 | 189 项通过（含与解析解、python-control、SciPy 的对照） |
++| 物理引擎测试 | 13 项通过 |
++| 类型检查与构建 | 通过 |
++| 浏览器端到端 | 全部通过：11 个页面点击遍历、9 个教学模式、24 项主流程 |
++| 截图检查 | 1080P、2K、4K、手机宽度，浅色与深色 |
++| Windows 脚本 | 在 Wine 9 中用 Windows 版 Python 3.13 运行，路径含中文和空格，主流程通过 |
++
++验证基准：K/[s(s+30)] 在 K=400 时超调 2.84%；K=100 为过阻尼，±2% 调节时间 1.065 s；K/[(s+1)(s+2)(s+3)] 临界增益 60。
++
++## 尚未验证
++
++- 没有在真实的 Windows 10/11 上运行。Wine 中为补齐其缺少的函数，替换了微软的 ucrtbase.dll，真实系统自带该文件。
++- 桌面快捷方式、自动打开浏览器、SmartScreen 提示需在真实 Windows 上确认。
++- 三维画面只用软件渲染测试过，未测独立显卡下的帧率。
++- Word 报告用 LibreOffice 检查过，未用 Microsoft Word 打开。
++
++## 已知限制
++
++- 不支持纯时滞环节 e^(−τs) 与离散系统。
++- 手机只能查看布局，软件仅接受本机访问。
++
++## 后续可做
++
++1. 在真实 Windows 上走一遍 README 的步骤。
++2. 时滞环节（Padé 近似）、离散系统、状态空间输入。
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..1f0d474
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,65 @@
++# ControlLab 控制系统交互式仿真实验室
++
++自动控制原理的仿真与教学软件。在本机运行，用浏览器显示界面，不需要账号和付费接口，安装后可以完全离线使用。
++
++## 一、快速开始（Windows 便携版，推荐）
++
++1. 把 `ControlLab-Windows便携版.zip` 解压到任意文件夹，例如 `D:\ControlLab`。请先解压再运行，不要在压缩包里直接双击。
++2. 双击 `start.bat`。首次启动约需十几秒，随后浏览器会自动打开。
++3. 需要桌面快捷方式时，双击一次 `install.bat`。它会自检并创建快捷方式。
++
++便携版自带 Python 和全部组件，不需要安装任何东西，也不需要联网。系统要求为 64 位 Windows 10 或 11，浏览器建议使用 Edge 或 Chrome。
++
++使用期间请保留启动窗口，关闭该窗口即退出软件。Windows 若提示“已保护你的电脑”，点击“更多信息”，再点击“仍要运行”。
++
++## 二、从源代码安装
++
++适合想修改代码的人。
++
++1. 安装 Python 3.11 或更高版本，安装时勾选 Add python.exe to PATH。
++2. 双击 `install.bat`。**这一步需要联网**，会下载约 100 MB 的 Python 组件，之后可以离线使用。
++3. 双击 `start.bat` 启动。
++
++源代码包已带有构建好的界面，不需要 Node.js。修改界面代码后，安装 Node.js 22 以上版本，再运行 `scripts\build.bat`。
++
++## 三、功能
++
++| 模块 | 内容 |
++| --- | --- |
++| 传递函数 | 表达式、系数、零极点三种输入，参数滑块，开闭环转换，历史与收藏 |
++| 时域分析 | 阶跃、脉冲、斜坡、正弦、自定义输入，多系统对比，理论值与仿真值分列 |
++| 根轨迹 | 完整轨迹与特征量，点击轨迹反求增益，分步绘制 |
++| 伯德图 | 精确曲线与渐近线，典型环节拆分，分步叠加，稳定裕度 |
++| 奈奎斯特图 | 虚轴极点的无穷大圆弧，包围圈数，频率游标 |
++| 劳斯判据 | 含参数的劳斯表，特殊情况，稳定范围，两参数稳定域 |
++| PID 控制器 | 扰动、噪声、饱和、抗积分饱和，两种自动整定，方案对比 |
++| 串联校正 | 超前、滞后、滞后-超前、自定义，指标验算，不可行原因说明 |
++| 3D 物理实验室 | 倒立摆、直流电机、弹簧质量阻尼、水箱、球杆 |
++| 例题库 | 36 道例题，带完整解答和交互图像 |
++
++每个计算模块都有“工程仿真”和“教学解题”两种模式。操作方法见软件内的“帮助”（F1）或 [使用说明](docs/使用说明.md)。
++
++## 四、数据与备份
++
++项目、历史版本和收藏保存在软件目录下的 `data` 文件夹。备份或换电脑时复制这个文件夹即可。软件目录不可写时，数据会改存到 `%LOCALAPPDATA%\ControlLab\data`，启动窗口会显示实际位置。
++
++升级时，用新版本覆盖其他文件，保留 `data` 文件夹。
++
++## 五、常见问题
++
++- **双击后窗口一闪而过**：在文件夹地址栏输入 `cmd` 回车，再输入 `start.bat`，可以看到错误信息。运行日志在 `data\logs`。
++- **端口被占用**：软件会自动改用 8766 等后续端口，以浏览器打开的地址为准。
++- **浏览器没有自动打开**：手动打开启动窗口中显示的地址，一般为 http://127.0.0.1:8765/ 。
++- **三维画面空白**：在浏览器设置中打开硬件加速，或更新显卡驱动。
++- **其他设备访问**：出于安全考虑，软件只接受本机访问。
++
++## 六、开发
++
++```
++backend\.venv\Scripts\python -m pip install -r backend\requirements-dev.txt
++cd backend  && .venv\Scripts\python -m pytest -q -n 4      后端测试
++cd frontend && npm ci && npm run build && npm test         类型检查、构建、物理引擎测试
++node frontend\e2e\check.mjs                                浏览器端到端检查（先启动软件）
++```
++
++源代码包中的 ARCHITECTURE.md 说明结构，PROGRESS.md 记录进度。
+diff --git a/backend/app/core/routh.py b/backend/app/core/routh.py
+index 6b6cfa2..9f5e8bb 100644
+--- a/backend/app/core/routh.py
++++ b/backend/app/core/routh.py
+@@ -174,7 +174,7 @@ def param_ranges(cs: tuple, name: str) -> dict:
+                       else rf"{nm}<{tex(b)}" if a == -sp.oo else rf"{tex(a)}<{nm}<{tex(b)}")
+         for key, v in (("lo", a), ("hi", b)):
+             if v not in (sp.oo, -sp.oo):
+-                q = to_exact(cs, {name: v if v.is_Rational else sp.Float(v, 17)})
++                q = to_exact(cs, {name: v if v.is_Rational else sp.Float(sp.N(v, 30), 30)})
+                 rs = [z for z in P.scaled_roots(P.fl(q)) if abs(z.real) < 1e-6 * max(1, abs(z)) and z.imag > 1e-6]
+                 r[key + "_w"] = float(rs[0].imag) if rs else None
+     return {"conditions": conds, "ranges": out}
+diff --git a/backend/app/examples.py b/backend/app/examples.py
+index e38e643..94c8f7d 100644
+--- a/backend/app/examples.py
++++ b/backend/app/examples.py
+@@ -54,7 +54,7 @@ def cmp_(name, expr, h="1", **params):
+ # ---------------------------------------------------------------- 1–5 指定例题
+ add("开环增益对二阶系统性能的影响", "时域分析", "基础", "time",
+     "单位负反馈系统的开环传递函数为 $G(s)=\\dfrac{K}{s^2+30s}$。分别取 $K=100$ 与 $K=400$，求系统的最大超调量 $\\sigma\\%$ 及 $\\pm2\\%$ 误差带下的调节时间 $t_s$。",
+-    S("K/(s^2+30s)", K=400), [("（1）K=100", "time", S("K/(s^2+30s)", K=100)), ("（2）K=400", "time", S("K/(s^2+30s)", K=400))],
++    S("K/(s^2+30s)", K=400), [("（1）K=100", "time", S("K/(s^2+30s)", K=100) | {"time": {"compare": [cmp_("K=400", "K/(s^2+30s)", K=400)]}}), ("（2）K=400", "time", S("K/(s^2+30s)", K=400))],
+     [cmp_("K=100", "K/(s^2+30s)", K=100)])
+ add("三阶系统根轨迹与稳定增益范围", "根轨迹", "基础", "rlocus",
+     "单位负反馈系统 $G(s)=\\dfrac{K}{(s+1)(s+2)(s+3)}$。绘制 $K$ 由 $0\\to\\infty$ 的根轨迹，并求系统稳定的 $K$ 值范围。",
+diff --git a/backend/app/main.py b/backend/app/main.py
+index f3cf364..1c31b68 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -84,7 +84,7 @@ def closed_or_open(s: System, loop: str):
+ 
+ @app.get("/api/health")
+ def health():
+-    return {"ok": True, "version": __version__}
++    return {"ok": True, "app": "ControlLab", "version": __version__}
+ 
+ 
+ @app.post("/api/tf/analyze")
+diff --git a/backend/app/report.py b/backend/app/report.py
+index 2807f06..e159273 100644
+--- a/backend/app/report.py
++++ b/backend/app/report.py
+@@ -135,6 +135,8 @@ def seq(ks) -> list:
+ 
+ def omml(latex: str):
+     s = latex.replace(r"\lg", r"\operatorname{lg}").replace(r"\dfrac", r"\frac").replace(r"\varnothing", r"\emptyset").replace(r"\mathscr", r"\mathcal")
++    # 成对的竖线转为定界符，否则部分文字处理软件会把它当作“或”运算符
++    s = re.sub(r"(?<!\\left)(?<!\\right)(?<!\\)\|([^|]+)\|(?!_)", lambda m: rf"\left|{m[1]}\right|" if m[1].count("{") == m[1].count("}") and r"\left" not in m[1] and r"\right" not in m[1] else m[0], s)
+     root = etree.fromstring(l2m.convert(s).encode())
+     e = _e("oMath")
+     for k in conv(root):
+diff --git a/backend/launcher.py b/backend/launcher.py
+new file mode 100644
+index 0000000..330ceaf
+--- /dev/null
++++ b/backend/launcher.py
+@@ -0,0 +1,108 @@
++"""ControlLab 启动器：选择端口、启动本机服务、打开浏览器。
++
++由 start.bat 调用，也可以直接运行：python backend/launcher.py [--no-browser] [--port 8765]
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import logging
++import os
++import socket
++import sys
++import threading
++import time
++import urllib.request
++import webbrowser
++from logging.handlers import RotatingFileHandler
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "backend"))
++OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 访问本机时忽略系统代理
++
++
++def data_dir() -> Path:
++    """优先使用软件目录下的 data；目录不可写时（如放在 Program Files）改用用户目录。"""
++    if os.environ.get("CONTROLLAB_DATA"):
++        return Path(os.environ["CONTROLLAB_DATA"])
++    d = ROOT / "data"
++    try:
++        d.mkdir(exist_ok=True)
++        t = d / ".write_test"
++        t.write_text("ok")
++        t.unlink()
++        return d
++    except OSError:
++        return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ControlLab" / "data"
++
++
++def running(port: int) -> bool:
++    try:
++        with OPENER.open(f"http://127.0.0.1:{port}/api/health", timeout=1) as r:
++            return json.load(r).get("app") == "ControlLab"
++    except Exception:
++        return False
++
++
++def free(port: int) -> bool:
++    with socket.socket() as s:
++        try:
++            s.bind(("127.0.0.1", port))
++            return True
++        except OSError:
++            return False
++
++
++def main() -> int:
++    for s in (sys.stdout, sys.stderr):
++        if hasattr(s, "reconfigure"):
++            s.reconfigure(encoding="utf-8", errors="replace")
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--port", type=int, default=8765)
++    ap.add_argument("--no-browser", action="store_true")
++    a = ap.parse_args()
++    if running(a.port):
++        print("ControlLab 已经在运行，正在打开浏览器。")
++        if not a.no_browser:
++            webbrowser.open(f"http://127.0.0.1:{a.port}/")
++        return 0
++    port = next((p for p in range(a.port, a.port + 30) if free(p)), None)
++    if port is None:
++        print(f"端口 {a.port} 至 {a.port + 29} 都被占用，无法启动。")
++        return 1
++    if not (ROOT / "frontend" / "dist" / "index.html").is_file():
++        print("缺少界面文件 frontend/dist。若使用的是源代码，请先运行 scripts\\build.bat。")
++        return 1
++    d = data_dir()
++    (d / "logs").mkdir(parents=True, exist_ok=True)
++    os.environ["CONTROLLAB_DATA"] = str(d)
++    h = RotatingFileHandler(d / "logs" / "controllab.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
++    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
++    logging.basicConfig(level=logging.WARNING, handlers=[h])
++    print("ControlLab 控制系统交互式仿真实验室")
++    print("正在启动计算服务，首次启动可能需要十几秒……", flush=True)
++    url = f"http://127.0.0.1:{port}/"
++
++    def ready():
++        for _ in range(240):
++            if running(port):
++                print(f"\n已启动：{url}\n数据目录：{d}\n使用期间请保留本窗口，关闭本窗口即退出软件。", flush=True)
++                if not a.no_browser:
++                    webbrowser.open(url)
++                return
++            time.sleep(0.5)
++
++    threading.Thread(target=ready, daemon=True).start()
++    import uvicorn
++
++    uvicorn.run("app.main:app", host="127.0.0.1", port=port, log_config=None, access_log=False)
++    return 0
++
++
++if __name__ == "__main__":
++    try:
++        code = main()
++    except KeyboardInterrupt:
++        code = 0
++    sys.exit(code)
+diff --git a/backend/requirements-dev.txt b/backend/requirements-dev.txt
+index deac172..53e076a 100644
+--- a/backend/requirements-dev.txt
++++ b/backend/requirements-dev.txt
+@@ -2,3 +2,4 @@ pytest>=8
+ httpx>=0.27
+ fonttools>=4.50
+ pytest-xdist>=3
++control>=0.10.1,<0.12
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index 652585f..c98edfc 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -3,6 +3,5 @@ uvicorn>=0.32,<1
+ numpy>=2.0,<3
+ scipy>=1.14,<2
+ sympy>=1.13,<2
+-control>=0.10.1,<0.12
+ python-docx>=1.1,<2
+ latex2mathml>=3.77,<4
+diff --git a/backend/tests/test_regress.py b/backend/tests/test_regress.py
+new file mode 100644
+index 0000000..f2d93a0
+--- /dev/null
++++ b/backend/tests/test_regress.py
+@@ -0,0 +1,27 @@
++"""由浏览器实测发现的问题。"""
++from fastapi.testclient import TestClient
++
++from app.main import app
++
++api = TestClient(app)
++
++
++def test_irrational_routh_bound_in_pid_teaching():
++    """稳定边界为无理数时，教学求解曾因类型转换崩溃。"""
++    sysd = {"mode": "expr", "expr": "K/[s(s+30)]", "h": "1", "params": {"K": 400}}
++    for c in ({"kp": 1, "ki": 2, "kd": 0.05, "n": 100}, {"kp": 0.7, "ki": 3.3, "kd": 0.13, "n": 37}, {"kp": 1, "ki": 0, "kd": 0.05, "n": 100}):
++        r = api.post("/api/teach/pid", json={"system": sysd, "pid": {"c": c, "opt": {}}})
++        assert r.status_code == 200, r.text
++
++
++def test_char_from_system():
++    r = api.post("/api/tf/char", json={"system": {"mode": "expr", "expr": "K/[s(s+1)(s+5)]", "h": "1/(s+a)", "params": {"K": 1, "a": 2}}}).json()
++    t = r["closedCoeffs"]["text"]
++    d = api.post("/api/routh", json={"text": t, "params": {"K": 1, "a": 2}})
++    assert d.status_code == 200 and d.json()["n"] == 4
++
++
++def test_history_snapshots():
++    api.put("/api/autosave", json={"p": {"x": 1}, "name": "甲"})
++    h = api.get("/api/history").json()
++    assert h and api.get(f"/api/history/{h[0]['id']}").json()["data"]
+diff --git a/docs/使用说明.md b/docs/使用说明.md
+new file mode 100644
+index 0000000..e9b5060
+--- /dev/null
++++ b/docs/使用说明.md
+@@ -0,0 +1,60 @@
++# ControlLab 使用说明
++
++## 界面
++
++- 左侧为功能导航，点击左上角图标可收起。
++- 顶部依次为项目名称、新建、打开、保存、撤销、重做、导出、实验报告、演示、主题。
++- 中间为图形区。拖动平移，滚轮缩放，双击复位，鼠标悬停查看数值。
++- 右侧为参数与指标。点击滑块名称旁的范围可以修改上下限，也可以直接输入数值。
++- 底部“公式推导与计算过程”可展开，与当前参数同步。
++- 各区域之间的分隔线都可以拖动。
++- 2K、4K 显示器文字偏小时，在“更多”菜单的“设置”中调整界面缩放。
++
++## 一个完整的例子
++
++题目：单位负反馈系统 G(s)=K/[s(s+1)(s+5)]，求稳定范围并设计 PID。
++
++1. 在“传递函数”中输入 `K/[s(s+1)(s+5)]`。
++2. 打开“根轨迹”。右侧显示稳定范围 0～30，虚轴交点 ±j2.236。
++3. 在轨迹上点击一点，软件反求 K 并更新阶跃响应。
++4. 打开“劳斯判据”，点击“取当前系统的特征方程”，再点击“逐步计算”，核对临界增益。
++5. 打开“伯德图”，查看相位裕度和幅值裕度。
++6. 打开“PID 控制器”，选择 PID，点击“临界比例度法”得到初值，再用滑块微调。点击方案区的加号保存，比较不同参数。
++7. 任何一步都可以切换到“教学解题”，查看完整过程。
++8. 点击“实验报告”，填写姓名和学号，导出 Word 或 PDF。
++
++## 传递函数写法
++
++| 写法 | 说明 |
++| --- | --- |
++| `K/[s(s+30)]` | 可省略乘号，可用三种括号 |
++| `10(s+2)/(s^2+2s+5)` | `^` 表示乘方 |
++| `wn^2/(s^2+2*zeta*wn*s+wn^2)` | `wn`、`zeta` 会显示为希腊字母 |
++| `1, 30, 0` | 系数方式，按降幂排列 |
++| `-1+2j, -1-2j` | 零极点方式，复数成对 |
++
++`K/s(s+30)` 会按从左到右理解为 (K/s)(s+30)，软件会提示。分母含多个因子时请加括号。
++
++## 理论值与仿真值
++
++- 理论公式只在适用时显示，否则写“不适用”。
++- 调节时间公式是包络线近似，与仿真值有差别属于正常现象。
++- 过阻尼系统没有超调，不能套用 3/(ζωn)。例如 G(s)=100/[s(s+30)] 的 ±2% 调节时间为 1.065 s。
++
++## 3D 物理实验室
++
++- 左键旋转，滚轮缩放，右键平移。触屏上单指旋转，双指缩放。
++- 可暂停、单步、重置、慢放或加速。
++- “施加扰动”中的按钮对物理模型施加真实的力、转矩或流量。
++- 倒立摆偏离超过 60° 时控制器自动切除，需要重置。
++- 修改物理参数后，可点击“按当前物理参数重新设计”更新 LQR 增益。
++
++## 导出
++
++- 图像：PNG（3 倍精度）、SVG、PDF。数据：CSV，可用 Excel 打开。
++- 实验报告：Word 文档中的公式是原生公式，可以编辑。打印时选择“另存为 PDF”可得到 PDF。
++- 项目文件：JSON，可发给他人导入，也可以直接拖入窗口。
++
++## 快捷键
++
++Ctrl+S 保存，Ctrl+O 打开，Ctrl+Z 撤销，Ctrl+Y 重做，Ctrl+E 导出，Ctrl+P 报告，Alt+1 至 Alt+9 切换模块，Alt+T 切换教学模式，Ctrl+J 计算过程，F9 演示，F1 帮助。
+diff --git a/frontend/README.md b/frontend/README.md
+deleted file mode 100644
+index 0a94166..0000000
+--- a/frontend/README.md
++++ /dev/null
+@@ -1,32 +0,0 @@
+-# React + TypeScript + Vite
+-
+-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+-
+-Currently, two official plugins are available:
+-
+-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
+-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+-
+-## React Compiler
+-
+-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+-
+-## Expanding the Oxlint configuration
+-
+-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
+-
+-```json
+-{
+-  "$schema": "./node_modules/oxlint/configuration_schema.json",
+-  "plugins": ["react", "typescript", "oxc"],
+-  "options": {
+-    "typeAware": true
+-  },
+-  "rules": {
+-    "react/rules-of-hooks": "error",
+-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
+-  }
+-}
+-```
+-
+-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+diff --git a/frontend/e2e/check.mjs b/frontend/e2e/check.mjs
+new file mode 100644
+index 0000000..64e60e5
+--- /dev/null
++++ b/frontend/e2e/check.mjs
+@@ -0,0 +1,139 @@
++// 端到端功能检查：node e2e/check.mjs  （需先启动后端；会写入后端的数据目录，请用独立的 CONTROLLAB_DATA）
++import { chromium } from 'playwright-core'
++import fs from 'node:fs'
++const URL_ = process.env.URL_ || 'http://127.0.0.1:8765/'
++const b = await chromium.launch({ channel: process.env.CHROME ? undefined : 'chrome', executablePath: process.env.CHROME, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--no-sandbox'] })
++let bad = 0
++const log = (ok, name, x = '') => { if (!ok) bad++; console.log(ok ? '通过' : '失败', name, x) }
++const open = async (m, mode = 'sim', auto = true) => {
++  const c = await b.newContext({ viewport: { width: 1600, height: 900 }, acceptDownloads: true })
++  const p = await c.newPage()
++  p.errs = []
++  p.on('console', (e) => e.type() === 'error' && !/422/.test(e.text()) && p.errs.push(e.text().slice(0, 300)))
++  p.on('pageerror', (e) => p.errs.push('EXC ' + e.message))
++  p.on('response', (r) => r.status() >= 500 && p.errs.push(r.status() + r.url()))
++  await p.addInitScript(([m, mode]) => localStorage.getItem('controllab-ui') || localStorage.setItem('controllab-ui', JSON.stringify({ state: { module: m, mode, theme: 'light', nav: true, rightW: 320, bottomH: 250, rightOpen: true, scale: 1 }, version: 0 })), [m, mode])
++  if (!auto) await p.route('**/api/autosave', (r) => r.fulfill({ json: { data: null } }))
++  await p.goto(URL_)
++  await p.waitForSelector('header')
++  await p.waitForTimeout(1200)
++  return p
++}
++const only = process.argv[2]
++const jobs = []
++// 1. 逐个点击每个模块中的所有按钮、开关、单选，确认无异常
++for (const m of ['tf', 'time', 'rlocus', 'bode', 'nyquist', 'routh', 'pid', 'comp', 'lab', 'examples', 'help'])
++  jobs.push(async () => {
++    const p = await open(m, 'sim', false)
++    const seen = new Set()
++    let n = 0
++    for (let pass = 0; pass < 3; pass++) {
++      const names = await p.evaluate(() => [...document.querySelectorAll('main button, aside button, #root > div > div > div:last-child li button, #root > div > div > div:last-child header + * button, main input[type=checkbox], aside input[type=checkbox], nav[aria-label=帮助目录] button')].map((e, i) => { e.dataset.t = i; return [i, (e.closest('label')?.textContent || e.getAttribute('aria-label') || e.textContent).trim().slice(0, 40)] }))
++      for (const [i, name] of names) {
++        if (seen.has(name) || /教学解题|保存三维/.test(name)) continue
++        seen.add(name)
++        const e = p.locator(`[data-t="${i}"]`).first()
++        if (!(await e.count()) || !(await e.isVisible()) || !(await e.isEnabled())) continue
++        await e.click({ timeout: 2000 }).catch(() => {})
++        n++
++        await p.waitForTimeout(70)
++        if (await p.getByText('这个页面显示出错了').count()) { log(false, m, '点击后崩溃：' + name); return p.context().close() }
++      }
++    }
++    await p.waitForTimeout(500)
++    log(!p.errs.filter((e) => !/422/.test(e)).length, `${m} 点击 ${n} 个控件`, p.errs.filter((e) => !/422/.test(e)).join(' | '))
++    await p.context().close()
++  })
++// 2. 教学模式逐步展开到底
++for (const m of ['tf', 'time', 'rlocus', 'bode', 'nyquist', 'routh', 'pid', 'comp', 'lab'])
++  jobs.push(async () => {
++    const p = await open(m, 'teach', false)
++    await p.waitForSelector('article')
++    const t = async () => (await p.locator('text=/^\\d+ \\/ \\d+$/').first().textContent()).split('/').map(Number)
++    const [a] = await t()
++    await p.getByRole('button', { name: '下一步', exact: true }).click()
++    const [c] = await t()
++    await p.getByRole('button', { name: '全部展开' }).click()
++    const [x, y] = await t()
++    const tex = await p.locator('.katex-error').count()
++    log(c === a + 1 && x === y && !tex && !p.errs.length, `${m} 教学模式 ${y} 步`, p.errs.join('|') + (tex ? ` 公式错误 ${tex}` : ''))
++    await p.context().close()
++  })
++await (async () => {
++  const q = only === 'flow' ? [] : [...jobs]
++  await Promise.all([0, 1, 2, 3].map(async () => { while (q.length) { const j = q.shift(); try { await j() } catch (e) { log(false, '任务异常', e.message.slice(0, 200)) } } }))
++})()
++
++// 3. 主流程：输入、滑块、撤销、保存、打开、导入导出、报告、恢复
++const p = await open('tf')
++await p.getByLabel('新建项目').click()
++const expr = p.getByLabel('开环传递函数 G(s)')
++await expr.fill('K/[s(s+1)(s+5)]')
++await p.waitForTimeout(1500)
++log((await p.locator('aside').textContent()).includes('−5'), '修改表达式后极点更新')
++await expr.fill('K/[s(s+1')
++await p.waitForTimeout(700)
++log(await p.locator('text=/括号/').count() > 0, '错误表达式有提示')
++await expr.fill('__import__("os").system("x")')
++await p.waitForTimeout(700)
++log((await expr.getAttribute('aria-invalid')) === 'true', '拒绝代码输入')
++await expr.fill('K/[s(s+1)(s+5)]')
++await p.waitForTimeout(700)
++await p.keyboard.press('Alt+3')
++await p.waitForTimeout(1000)
++const kIn = p.locator('aside').getByLabel('K', { exact: true }).first()
++await kIn.fill('29')
++await kIn.press('Enter')
++await p.waitForTimeout(1000)
++log((await p.locator('aside').textContent()).includes('0 < K < 30') || /30/.test(await p.locator('aside').textContent()), '根轨迹给出临界增益 30')
++await kIn.fill('31'); await kIn.press('Enter'); await p.waitForTimeout(900)
++log((await p.locator('aside').textContent()).includes('不稳定'), 'K=31 判为不稳定')
++await p.keyboard.press('Control+z'); await p.waitForTimeout(400)
++log((await kIn.inputValue()) === '29', '撤销', await kIn.inputValue())
++await p.keyboard.press('Control+y'); await p.waitForTimeout(400)
++log((await kIn.inputValue()) === '31', '重做')
++const pt = await p.evaluate(() => { const e = document.querySelector('[role=img][aria-label*=根轨迹]'); const l = e._fullLayout; const r = e.getBoundingClientRect(); return [r.left + l.xaxis._offset + l.xaxis.d2p(-0.3), r.top + l.yaxis._offset + l.yaxis.d2p(0)] })
++await p.mouse.click(...pt); await p.waitForTimeout(900)
++log(Math.abs((await kIn.inputValue()) - 0.987) < 0.1, '点击轨迹反求 K', await kIn.inputValue())
++await p.keyboard.press('Control+s'); await p.waitForTimeout(300)
++await p.getByLabel('项目名称').fill('端到端测试项目'); await p.keyboard.press('Enter'); await p.waitForTimeout(700)
++log(await p.locator('header').getByText('端到端测试项目').count() === 1, '保存项目')
++const dl = async (f) => { const [d] = await Promise.all([p.waitForEvent('download', { timeout: 30000 }), f()]); const path = '/tmp/dl-' + d.suggestedFilename(); await d.saveAs(path); return [path, fs.statSync(path).size] }
++for (const f of ['PNG', 'SVG', 'PDF', 'CSV 数据']) {
++  await p.keyboard.press('Control+e')
++  await p.getByRole('radio', { name: f }).click()
++  const [path, size] = await dl(() => p.getByRole('dialog').getByRole('button', { name: '导出', exact: true }).click())
++  log(size > 1500, '导出 ' + f, `${path} ${size}`)
++  await p.waitForTimeout(1200)
++}
++await p.keyboard.press('Control+p')
++await p.getByLabel('姓名').fill('测试')
++{ const [path, size] = await dl(() => p.getByRole('button', { name: '导出 Word 文档' }).click()); log(size > 50000, '导出 Word', `${path} ${size}`) }
++await p.evaluate(() => { window.print = () => (window.__printed = document.getElementById('print-root').innerHTML.length) })
++await p.getByRole('button', { name: /打印/ }).click(); await p.waitForTimeout(4000)
++log((await p.evaluate(() => window.__printed)) > 20000, '打印版报告有内容')
++await p.emulateMedia({ media: 'print' }); await p.pdf({ path: '/tmp/dl-report.pdf', preferCSSPageSize: true }); await p.emulateMedia({ media: 'screen' })
++await p.keyboard.press('Escape')
++await p.getByLabel('更多').click()
++const [json] = await dl(() => p.getByRole('menuitem', { name: '导出项目文件' }).click())
++log(JSON.parse(fs.readFileSync(json)).data.system.expr === 'K/[s(s+1)(s+5)]', '导出 JSON')
++await p.getByLabel('新建项目').click(); await p.waitForTimeout(300)
++await p.getByLabel('更多').click()
++{ const [fc] = await Promise.all([p.waitForEvent('filechooser'), p.getByRole('menuitem', { name: '导入项目文件' }).click()]); await fc.setFiles(json); await p.waitForTimeout(800) }
++await p.keyboard.press('Alt+1'); await p.waitForTimeout(500)
++log((await expr.inputValue()) === 'K/[s(s+1)(s+5)]', '导入 JSON')
++await p.waitForTimeout(1500); await p.reload(); await p.waitForTimeout(1500)
++log((await expr.inputValue()) === 'K/[s(s+1)(s+5)]', '重新打开后恢复自动保存')
++await p.keyboard.press('Control+o'); await p.waitForTimeout(500)
++await p.getByRole('dialog').getByText('端到端测试项目').first().click(); await p.waitForTimeout(600)
++log(await p.locator('header').getByText('端到端测试项目').count() === 1, '打开已保存项目')
++await p.getByLabel('更多').click(); await p.getByRole('menuitem', { name: '历史版本' }).click(); await p.waitForTimeout(400)
++log(await p.getByRole('dialog').locator('button').count() > 1, '历史版本有记录'); await p.keyboard.press('Escape')
++await p.keyboard.press('F9'); await p.waitForTimeout(500)
++log(await p.getByText('退出演示').count() === 1 && !(await p.locator('header').count()), '演示模式'); await p.keyboard.press('F9'); await p.waitForTimeout(400)
++await p.keyboard.press('Alt+t'); await p.waitForTimeout(400); log(await p.locator('article').count() > 0, 'Alt+T 切换教学模式'); await p.keyboard.press('Alt+t')
++await p.getByLabel('切换到深色主题').click(); log(await p.evaluate(() => document.documentElement.dataset.theme) === 'dark', '深色主题')
++log(!p.errs.length, '主流程无控制台错误', p.errs.join(' | '))
++await b.close()
++console.log(bad ? `共 ${bad} 项失败` : '全部通过')
++process.exit(bad ? 1 : 0)
+diff --git a/frontend/e2e/shots.mjs b/frontend/e2e/shots.mjs
+new file mode 100644
+index 0000000..4987812
+--- /dev/null
++++ b/frontend/e2e/shots.mjs
+@@ -0,0 +1,22 @@
++// 各模块截图：node e2e/shots.mjs 输出目录 [宽] [高] [light|dark] [sim|teach] [模块...]
++import { chromium } from 'playwright-core'
++const [, , out = 'shots', w = '1920', h = '1080', theme = 'light', mode = 'sim', ...mods] = process.argv
++const all = mods.length ? mods : ['tf', 'time', 'rlocus', 'bode', 'nyquist', 'routh', 'pid', 'comp', 'lab', 'examples', 'help']
++const b = await chromium.launch({ channel: process.env.CHROME ? undefined : 'chrome', executablePath: process.env.CHROME, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--no-sandbox'] })
++const scale = Number(process.env.UISCALE || 1)
++await Promise.all([0, 1, 2].map(async (k) => {
++  for (const m of all.filter((_, i) => i % 3 === k)) {
++    const c = await b.newContext({ viewport: { width: +w, height: +h }, isMobile: +w < 600, hasTouch: +w < 600 })
++    const p = await c.newPage()
++    p.on('console', (e) => ['error', 'warning'].includes(e.type()) && !/GPU|WebGL|GL Driver/.test(e.text()) && console.log(m, e.type(), e.text().slice(0, 300)))
++    p.on('pageerror', (e) => console.log(m, 'EXC', e.message))
++    p.on('response', (r) => r.status() >= 400 && console.log(m, r.status(), r.url()))
++    await p.addInitScript(([m, theme, mode, scale]) => localStorage.setItem('controllab-ui', JSON.stringify({ state: { module: m, theme, mode, nav: true, rightW: 320, bottomH: 250, bottomOpen: false, rightOpen: true, scale }, version: 0 })), [m, theme, mode, scale])
++    if (process.env.LAB) await p.route('**/api/autosave', (r) => r.fulfill({ json: { data: { p: { lab: { kind: process.env.LAB } } } } }))
++    await p.goto('http://127.0.0.1:8765/')
++    await p.waitForTimeout(m === 'lab' ? 6000 : 3500)
++    await p.screenshot({ path: `${out}/${m}-${w}-${theme}-${mode}${process.env.LAB || ''}.png` })
++    await c.close()
++  }
++}))
++await b.close()
+diff --git a/frontend/src/components/Frame.tsx b/frontend/src/components/Frame.tsx
+index 1d10230..89065e7 100644
+--- a/frontend/src/components/Frame.tsx
++++ b/frontend/src/components/Frame.tsx
+@@ -73,7 +73,7 @@ export function Frame({ module, title, main, panel, toolbar }: { module: ModuleI
+   useEffect(() => setFig(0), [sol?.title, src])
+   const figs = sol?.figures ?? []
+   const F = figs[Math.min(fig, figs.length - 1)]
+-  const onRight = useCallback((d: number) => useUi.getState().set({ rightW: Math.min(620, Math.max(250, useUi.getState().rightW - d)) }), [])
++  const onRight = useCallback((d: number) => useUi.getState().set({ rightW: Math.min(620, Math.max(250, useUi.getState().rightW - d / useUi.getState().scale)) }), [])
+   const onBottom = useCallback((d: number) => useUi.getState().set({ bottomH: Math.min(innerHeight - 260, Math.max(110, useUi.getState().bottomH - d)) }), [])
+   const showRight = mobile ? ui.mobileRight : ui.rightOpen && !ui.present
+   return (
+@@ -147,7 +147,7 @@ export function Frame({ module, title, main, panel, toolbar }: { module: ModuleI
+           <aside
+             aria-label="参数与性能指标"
+             className={mobile ? 'fixed inset-x-0 bottom-0 z-30 max-h-[62vh] overflow-auto rounded-t-lg border-t border-line2 bg-panel pb-6 shadow-[0_-6px_24px_rgba(0,0,0,.18)]' : 'shrink-0 overflow-auto bg-panel'}
+-            style={mobile ? undefined : { width: ui.rightW }}
++            style={mobile ? undefined : { width: ui.rightW * ui.scale }}
+           >
+             {mobile && (
+               <button type="button" className="sticky top-0 z-10 flex h-9 w-full items-center justify-center border-b border-line bg-panel text-sm text-ink2" onClick={() => ui.set({ mobileRight: false })}>
+diff --git a/frontend/src/components/Plot.tsx b/frontend/src/components/Plot.tsx
+index 71861c9..2644830 100644
+--- a/frontend/src/components/Plot.tsx
++++ b/frontend/src/components/Plot.tsx
+@@ -59,6 +59,7 @@ export const Plot = memo(({ id, title, data, layout, className, rev = 0, onPoint
+   const scale = useUi((s) => s.scale)
+   const cb = useRef(onPoint)
+   cb.current = onPoint
++  const pending = useRef<any>(null)
+   const full = useMemo(
+     () =>
+       scaleFonts(
+@@ -77,7 +78,7 @@ export const Plot = memo(({ id, title, data, layout, className, rev = 0, onPoint
+   useEffect(() => {
+     const el = ref.current as any
+     if (!el) return
+-    void Plotly.react(el, data, full, { responsive: false, displaylogo: false, scrollZoom: true, locale: 'zh-CN', doubleClick: 'reset', modeBarButtonsToRemove: ['toImage', 'select2d', 'lasso2d', 'autoScale2d', 'toggleSpikelines', 'hoverClosestCartesian', 'hoverCompareCartesian'] })
++    pending.current = Plotly.react(el, data, full, { responsive: false, displaylogo: false, scrollZoom: true, displayModeBar: matchMedia('(hover: none)').matches ? false : 'hover', locale: 'zh-CN', doubleClick: 'reset', modeBarButtonsToRemove: ['toImage', 'select2d', 'lasso2d', 'autoScale2d', 'toggleSpikelines', 'hoverClosestCartesian', 'hoverCompareCartesian'] })
+   }, [data, full])
+ 
+   useEffect(() => {
+@@ -88,7 +89,7 @@ export const Plot = memo(({ id, title, data, layout, className, rev = 0, onPoint
+     const ro = new ResizeObserver(() => {
+       cancelAnimationFrame(raf)
+       raf = requestAnimationFrame(() => {
+-        if (el._fullLayout && el.offsetWidth > 20 && el.offsetHeight > 20) void Plotly.Plots.resize(el)
++        if (el._fullLayout && el.offsetWidth > 20 && el.offsetHeight > 20) pending.current = Plotly.Plots.resize(el)
+       })
+     })
+     ro.observe(el)
+@@ -112,10 +113,18 @@ export const Plot = memo(({ id, title, data, layout, className, rev = 0, onPoint
+       el.removeEventListener('pointerdown', md, true)
+       removeEventListener('pointerup', mu, true)
+       if (charts.get(id)?.el === el) charts.delete(id)
+-      Plotly.purge(el)
+     }
+   }, [id, title])
+ 
++  // 绘制与自适应边距是异步的，等最近一次完成后再清理，否则快速切换页面时 Plotly 会访问已删除的布局
++  useEffect(() => {
++    const el = ref.current
++    return () => {
++      const done = () => el && !el.isConnected && Plotly.purge(el)
++      void Promise.resolve(pending.current).then(done, done)
++    }
++  }, [])
++
+   return (
+     <div className={'relative min-h-0 min-w-0 ' + (className ?? 'h-full w-full')} style={{ background: p.bg }}>
+       <div ref={ref} className="absolute inset-0" role="img" aria-label={title} />
+diff --git a/frontend/src/components/Solution.tsx b/frontend/src/components/Solution.tsx
+index f6c17f0..349b34f 100644
+--- a/frontend/src/components/Solution.tsx
++++ b/frontend/src/components/Solution.tsx
+@@ -55,7 +55,7 @@ function StepLine({ s }: { s: Step }) {
+   )
+ }
+ 
+-const Head = ({ children }: { children: ReactNode }) => <h3 className="mt-4 mb-1 border-b border-line pb-0.5 text-[1.05em] font-bold">{children}</h3>
++const Head = ({ children }: { children: ReactNode }) => <h3 className="break-after-avoid mt-4 mb-1 border-b border-line pb-0.5 text-[1.05em] font-bold">{children}</h3>
+ 
+ /** 卷面条目：把整份解答展开为可逐行显示的序列 */
+ function flatten(sol: Solution, figure?: (i: number) => ReactNode): ReactNode[] {
+@@ -122,7 +122,7 @@ function flatten(sol: Solution, figure?: (i: number) => ReactNode): ReactNode[]
+   out.push(
+     <>
+       <Head>最终答案</Head>
+-      <div className="border-l-[3px] border-accent py-1 pl-3">
++      <div className="avoid-break border-l-[3px] border-accent py-1 pl-3">
+         <span className="font-bold">答：</span>
+         {sol.answer.map((a, i) => (
+           <p key={i} className="py-0.5">
+diff --git a/frontend/src/components/ui.tsx b/frontend/src/components/ui.tsx
+index ea2814a..bf0eecb 100644
+--- a/frontend/src/components/ui.tsx
++++ b/frontend/src/components/ui.tsx
+@@ -44,7 +44,7 @@ export function IconBtn({ label, children, active, className, ...p }: { label: s
+ 
+ export function Segmented<T extends string | number>({ value, options, onChange, full, label }: { value: T; options: { v: T; t: string; d?: boolean }[]; onChange: (v: T) => void; full?: boolean; label?: string }) {
+   return (
+-    <div role="radiogroup" aria-label={label} className={cx('inline-flex rounded-md border border-line bg-sunken p-0.5', full && 'flex w-full')}>
++    <div role="radiogroup" aria-label={label} className={cx('inline-flex max-w-full overflow-x-auto rounded-md border border-line bg-sunken p-0.5', full && 'flex w-full')}>
+       {options.map((o) => (
+         <button
+           key={o.v}
+@@ -53,7 +53,7 @@ export function Segmented<T extends string | number>({ value, options, onChange,
+           aria-checked={o.v === value}
+           disabled={o.d}
+           onClick={() => onChange(o.v)}
+-          className={cx('h-6 rounded-[4px] px-2.5 text-sm whitespace-nowrap transition-colors disabled:opacity-40', full && 'flex-1 px-1', o.v === value ? 'bg-panel font-medium text-ink shadow-[0_0_0_1px_var(--c-line2)]' : 'text-ink2 hover:text-ink')}
++          className={cx('h-6 shrink-0 rounded-[4px] px-2.5 text-sm whitespace-nowrap transition-colors disabled:opacity-40', full && 'flex-1 px-1', o.v === value ? 'bg-panel font-medium text-ink shadow-[0_0_0_1px_var(--c-line2)]' : 'text-ink2 hover:text-ink')}
+         >
+           {o.t}
+         </button>
+@@ -148,11 +148,13 @@ export function Field({ label, children, hint }: { label: ReactNode; children: R
+ }
+ 
+ /** 参数滑块：数值可直接输入，范围可编辑 */
+-export function Slider({ label, tex, value, min, max, step, onChange, onRange, unit, log }: { label: string; tex?: string; value: number; min: number; max: number; step?: number; onChange: (v: number) => void; onRange?: (min: number, max: number) => void; unit?: string; log?: boolean }) {
++export function Slider({ label, tex, value, min, max, step, onChange, onRange, unit, log, auto }: { /** 范围由当前值推算而非用户指定：拖动期间保持不变，避免范围随数值漂移 */ auto?: boolean; label: string; tex?: string; value: number; min: number; max: number; step?: number; onChange: (v: number) => void; onRange?: (min: number, max: number) => void; unit?: string; log?: boolean }) {
+   const [edit, setEdit] = useState(false)
+   const id = useId()
+-  const lo = Math.min(min, value)
+-  const hi = Math.max(max, value)
++  const held = useRef([min, max])
++  if (!auto || value < held.current[0] || value > held.current[1] * 1.0001) held.current = [min, max]
++  const lo = Math.min(held.current[0], value)
++  const hi = Math.max(held.current[1], value)
+   const L = log && lo > 0
+   const toS = (v: number) => (L ? Math.log10(v / lo) / Math.log10(hi / lo) : v)
+   const fromS = (q: number) => (L ? Number((lo * (hi / lo) ** q).toPrecision(3)) : q)
+@@ -169,7 +171,7 @@ export function Slider({ label, tex, value, min, max, step, onChange, onRange, u
+             </button>
+           )}
+         </label>
+-        <Num value={value} onChange={(v) => v !== null && onChange(v)} unit={unit} width={unit ? '6.5rem' : '5rem'} label={label} />
++        <Num value={value} onChange={(v) => v !== null && onChange(v)} unit={unit} width={unit ? `${4.4 + unit.length * 0.44}rem` : '5rem'} label={label} />
+       </div>
+       {edit && onRange && (
+         <div className="my-1 flex items-center gap-2 text-xs text-ink3">
+diff --git a/frontend/src/index.css b/frontend/src/index.css
+index 8852c95..ed89a73 100644
+--- a/frontend/src/index.css
++++ b/frontend/src/index.css
+@@ -97,12 +97,13 @@ body {
+ button { cursor: pointer; }
+ button:disabled { cursor: not-allowed; }
+ :focus-visible { outline: 2px solid var(--c-accent); outline-offset: 1px; }
++svg.lucide { transform: scale(var(--ui-scale, 1)); }
+ .num { font-variant-numeric: tabular-nums; font-feature-settings: 'tnum', 'cv11'; }
+ 
+ * { scrollbar-width: thin; scrollbar-color: var(--c-line2) transparent; }
+ 
+ /* 滑块 */
+-input[type='range'] { appearance: none; background: transparent; height: 20px; width: 100%; margin: 0; cursor: pointer; }
++input[type='range'] { display: block; appearance: none; background: transparent; height: 20px; width: 100%; margin: 0; cursor: pointer; }
+ input[type='range']::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(to right, var(--c-accent) var(--fill, 0%), var(--c-line2) var(--fill, 0%)); }
+ input[type='range']::-moz-range-track { height: 4px; border-radius: 2px; background: var(--c-line2); }
+ input[type='range']::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--c-accent); }
+diff --git a/frontend/src/lab/engine.ts b/frontend/src/lab/engine.ts
+index 5280bd6..c0662c7 100644
+--- a/frontend/src/lab/engine.ts
++++ b/frontend/src/lab/engine.ts
+@@ -234,6 +234,7 @@ export class Sim {
+     if (kind === 'motor') this.angle += ((this.x[1] + x[1]) / 2) * DT
+     if (kind === 'ballbeam') this.angle -= (x[0] - this.x[0]) / p.Rb
+     this.x = x
++    if (this.n === 0) this.hist.u[0] = this.u
+     this.n++
+     this.t = this.n * DT
+     if (this.n % REC === 0) this.record()
+diff --git a/frontend/src/lab/scenes.ts b/frontend/src/lab/scenes.ts
+index 4d08205..360562f 100644
+--- a/frontend/src/lab/scenes.ts
++++ b/frontend/src/lab/scenes.ts
+@@ -60,7 +60,7 @@ function label(text: string, h = 0.09, color = '#3c4650') {
+ function ruler(from: number, to: number, major: number, minor: number, unit: string, size = 0.05) {
+   const g = new THREE.Group()
+   const m = M.dark()
+-  g.add(box(to - from + 0.04, 0.012, size * 1.6, M.white(), [(from + to) / 2, 0, 0], 0.003))
++  g.add(box(to - from + 0.04, 0.012, size * 4.6, M.white(), [(from + to) / 2, 0, size * 1.35], 0.003))
+   const n = Math.round((to - from) / minor)
+   const k = Math.round(major / minor)
+   for (let i = 0; i <= n; i++) {
+@@ -68,8 +68,8 @@ function ruler(from: number, to: number, major: number, minor: number, unit: str
+     const big = i % k === 0
+     g.add(mesh(new THREE.BoxGeometry(big ? 0.006 : 0.003, 0.002, size * (big ? 0.8 : 0.45)), m, [x, 0.0075, -size * 0.35 + (big ? 0 : -size * 0.15)], [0, 0, 0], false))
+     if (big) {
+-      const t = label(`${Number(x.toFixed(2))}${i === n ? ' ' + unit : ''}`.replace('-', '−'), size * 1.5)
+-      t.position.set(x, 0.009, size * 1.7)
++      const t = label(`${Number(x.toFixed(2))}${i === n ? ' ' + unit : ''}`.replace('-', '−'), size * 2.3)
++      t.position.set(x, 0.009, size * 2)
+       t.rotation.x = -Math.PI / 2
+       g.add(t)
+     }
+@@ -155,7 +155,8 @@ class Arrow {
+ 
+ const marker = (h = 0.1) => mesh(new THREE.ConeGeometry(h * 0.4, h, 4), M.red(), [0, 0, 0], [0, Math.PI / 4, 0])
+ 
+-type Built = { cam: V3; look: V3; far?: number; update: Updater }
++/** cam 只给出视线方向；距离由 w、h（需要完整看到的宽与高，米）和画面比例算出 */
++type Built = { cam: V3; look: V3; w: number; h: number; update: Updater }
+ type Builder = (g: THREE.Group, p: P) => Built
+ 
+ const pendulum: Builder = (g, p) => {
+@@ -193,7 +194,7 @@ const pendulum: Builder = (g, p) => {
+   mk.position.set(0, 0.14, 0.42)
+   g.add(mk)
+   return {
+-    cam: [1.4, 1.75, 4.3], look: [0, 0.85, 0],
++    cam: [0.55, 2.0, 4.3], look: [0, 0.8, 0], w: 5.2, h: 2.1,
+     update: (S, _p, ref) => {
+       cart.position.x = S.x[0]
+       pole.rotation.z = -S.x[2]
+@@ -267,7 +268,7 @@ const motor: Builder = (g, p) => {
+   g.add(dial)
+   const clampA = (w: number) => ang(Math.max(-320, Math.min(320, w)))
+   return {
+-    cam: [1.9, 1.35, 2.3], look: [0.1, 0.6, 0],
++    cam: [1.1, 0.9, 2.3], look: [0.05, 0.68, 0], w: 2.3, h: 1.6,
+     update: (S, _p, ref) => {
+       rot.rotation.x = S.angle % (2 * Math.PI)
+       nw.rotation.z = clampA(S.x[1])
+@@ -322,7 +323,7 @@ const msd: Builder = (g, p) => {
+   mk.position.set(0, 0.16, 0.36)
+   g.add(mk)
+   return {
+-    cam: [1.3, 1.35, 2.9], look: [-0.15, 0.25, 0],
++    cam: [0.75, 1.1, 2.9], look: [-0.1, 0.3, 0], w: 3.9, h: 1.3,
+     update: (S, _p, ref) => {
+       const x = S.x[0]
+       block.position.x = x
+@@ -358,17 +359,17 @@ const tank: Builder = (g, p) => {
+   g.add(water, glass, ring(B + TANK_H, M.steel()), ring(B, M.steel(), 0.018))
+   // 液位标尺
+   const st = new THREE.Group()
+-  st.add(box(0.07, TANK_H, 0.012, M.white(), [0, TANK_H / 2, 0], 0.003))
++  st.add(box(0.34, TANK_H + 0.12, 0.012, M.white(), [0.12, TANK_H / 2, 0], 0.003))
+   for (let i = 0; i <= 20; i++) {
+     const big = i % 5 === 0
+     st.add(mesh(new THREE.BoxGeometry(big ? 0.045 : 0.025, 0.005, 0.002), M.dark(), [-0.012, i / 10, 0.0075], [0, 0, 0], false))
+     if (big) {
+       const l = label(i / 10 + ' m', 0.075)
+-      l.position.set(0.14, i / 10, 0.01)
++      l.position.set(0.15, i / 10, 0.01)
+       st.add(l)
+     }
+   }
+-  st.position.set(R + 0.06, B, 0.02)
++  st.position.set(R + 0.1, B, -0.12)
+   g.add(st)
+   const target = ring(B + 1, M.red(), 0.008)
+   g.add(target)
+@@ -413,7 +414,7 @@ const tank: Builder = (g, p) => {
+     )
+   }
+   return {
+-    cam: [2.2, 2.5, 4.3], look: [0, 1.35, 0], far: 9,
++    cam: [1.6, 1.0, 4.3], look: [0, 1.35, 0], w: 2.9, h: 3.2,
+     update: (S, q, ref) => {
+       const h = Math.max(0.002, S.x[0])
+       water.scale.y = h
+@@ -465,10 +466,11 @@ const ballbeam: Builder = (g, p) => {
+   arm.add(box(0.1, 0.018, 0.008, M.white(), [0.04, 0, 0], 0.004))
+   const link = cyl(0.004, 1, M.steel())
+   g.add(arm, link)
++  beam.add(cyl(0.004, 0.12, M.steel(), [sx + 0.08, 0, 0.05], Z))
+   const la = 0.08
+   const bx = sx + la
+   return {
+-    cam: [0.35, 0.72, 1.25], look: [0, 0.27, 0],
++    cam: [0.3, 0.55, 1.25], look: [0, 0.24, 0], w: 1.35, h: 0.65,
+     update: (S, _q, ref) => {
+       const ph = S.x[2]
+       beam.rotation.z = ph
+@@ -484,7 +486,7 @@ const ballbeam: Builder = (g, p) => {
+       const ay = sy + la * Math.sin(a)
+       const len = Math.hypot(tx - ax, ty - ay)
+       link.scale.y = len
+-      link.position.set((tx + ax) / 2, (ty + ay) / 2, 0.115 * 0.5 + 0.03)
++      link.position.set((tx + ax) / 2, (ty + ay) / 2, 0.104)
+       link.rotation.z = -Math.atan2(tx - ax, ty - ay)
+       arm.position.z = link.position.z
+     },
+@@ -538,9 +540,10 @@ export class Stage {
+     this.scene.background = new THREE.Color(bg)
+     this.scene.fog = new THREE.Fog(bg, 9, 22)
+     ;(this.floor.material as THREE.MeshStandardMaterial).color.set(dark ? 0x2a3037 : 0xd9dee3)
+-    this.scene.environmentIntensity = dark ? 0.45 : 0.75
+-    this.sun.intensity = dark ? 1.7 : 2.2
++    this.scene.environmentIntensity = dark ? 0.4 : 0.55
++    this.sun.intensity = dark ? 1.9 : 2.6
+     this.renderer.toneMappingExposure = dark ? 0.95 : 1
++    if (this.home) this.view()
+     if (this.grid) {
+       this.scene.remove(this.grid)
+       this.grid.dispose()
+@@ -570,10 +573,15 @@ export class Stage {
+   view() {
+     if (!this.home) return
+     const look = new THREE.Vector3(...this.home.look)
+-    const k = Math.max(1, 1.45 / this.camera.aspect)
+-    this.camera.position.set(...this.home.cam).sub(look).multiplyScalar(k).add(look)
++    const t = Math.tan((this.camera.fov * Math.PI) / 360)
++    const d = Math.max(this.home.h / 2 / t, this.home.w / 2 / t / this.camera.aspect) * 1.12
++    this.camera.position.set(...this.home.cam).sub(look).setLength(d).add(look)
+     this.controls.target.copy(look)
+-    const d = this.camera.position.distanceTo(look)
++    const fog = this.scene.fog as THREE.Fog | null
++    if (fog) {
++      fog.near = d * 1.6
++      fog.far = d * 1.6 + 14
++    }
+     this.controls.minDistance = d * 0.25
+     this.controls.maxDistance = Math.max(9, d * 1.5)
+     this.controls.update()
+diff --git a/frontend/src/modules/common.tsx b/frontend/src/modules/common.tsx
+index 8e0942f..8ef3add 100644
+--- a/frontend/src/modules/common.tsx
++++ b/frontend/src/modules/common.tsx
+@@ -53,7 +53,7 @@ export function ParamSliders({ names, exclude = [] }: { names: string[]; exclude
+         const v = params[n] ?? 1
+         const r = ranges[n] ?? defaultRange(n, v)
+         return (
+-          <Slider key={n} label={paramText(n)} tex={paramTex(n)} value={v} min={r.min} max={r.max} onChange={(x) => up({ system: { params: { ...params, [n]: x } } }, 'param-' + n)} onRange={(min, max) => up({ ranges: { ...ranges, [n]: { min, max } } })} />
++          <Slider key={n} auto={!ranges[n]} label={paramText(n)} tex={paramTex(n)} value={v} min={r.min} max={r.max} onChange={(x) => up({ system: { params: { ...params, [n]: x } } }, 'param-' + n)} onRange={(min, max) => up({ ranges: { ...ranges, [n]: { min, max } } })} />
+         )
+       })}
+     </>
+@@ -147,7 +147,7 @@ export function SystemCard({ exclude = [], plant }: { exclude?: string[]; plant?
+       {error ? <Notice tone="bad">{error.message}</Notice> : data && <Tex block tex={`G(s)=${data.latex}` + (data.unity === false && !plant ? `,\\quad H(s)=${data.latexH}` : '')} />}
+       {edit && system.mode === 'expr' && (
+         <div className="space-y-1.5">
+-          <ExprInput label="开环传递函数 G(s)" field="expr" value={system.expr} onCommit={(expr) => up({ system: { mode: 'expr', expr } })} />
++          <ExprInput label="开环传递函数 G(s)" field="expr" value={system.expr} onCommit={(expr) => up({ system: { mode: 'expr', expr }, ranges: {} })} />
+           {!plant && <ExprInput label="反馈传递函数 H(s)" field="h" placeholder="H(s)，默认 1" value={system.h} onCommit={(h) => up({ system: { h: h || '1' } })} />}
+         </div>
+       )}
+diff --git a/frontend/src/modules/comp.tsx b/frontend/src/modules/comp.tsx
+index 1b2d143..98aedb0 100644
+--- a/frontend/src/modules/comp.tsx
++++ b/frontend/src/modules/comp.tsx
+@@ -22,7 +22,7 @@ export function CompBode({ p, id, gc = true }: { p: Project; id: string; gc?: bo
+   const [tr, lay] = useMemo(() => {
+     const L: any = {
+       showlegend: true, hovermode: 'x', margin: { l: 62, r: 18, t: 32, b: 44 }, shapes: [], annotations: [],
+-      xaxis: axis(c, '角频率 ω (rad/s)', { type: 'log', dtick: 1, minor: { showgrid: true, dtick: 'D1', gridcolor: c.grid, griddash: 'dot' }, zeroline: false, anchor: 'y2' }),
++      xaxis: axis(c, '角频率 ω (rad/s)', { type: 'log', dtick: 1, minor: { showgrid: true, dtick: 'D1', gridcolor: c.grid, griddash: 'dot' }, zeroline: false, mirror: 'all', anchor: 'y2' }),
+       yaxis: axis(c, '幅值 (dB)', { domain: [0.47, 1] }), yaxis2: axis(c, '相角 (°)', { domain: [0, 0.43] }),
+     }
+     if (!d) return [[], L]
+@@ -123,7 +123,7 @@ export default function CompModule() {
+             {q.error_kind !== 'none' && <Field label="指标数值"><Num value={q.error_value} min={0} onChange={(v) => v && so({ error_value: v })} /></Field>}
+           </Section>
+           <Section title="设计结果">
+-            {d && !d.feasible && <Notice tone="bad"><strong>指标无法满足。</strong>{d.reason}</Notice>}
++            {d && !d.feasible && (/不需要|无需/.test(d.reason) ? <Notice><strong>无需此校正。</strong>{d.reason}</Notice> : <Notice tone="bad"><strong>指标无法满足。</strong>{d.reason}</Notice>)}
+             {d?.feasible && (
+               <>
+                 <div className="text-sm">{NAME[d.method]}</div>
+diff --git a/frontend/src/modules/help.tsx b/frontend/src/modules/help.tsx
+index 9fa148e..e573be0 100644
+--- a/frontend/src/modules/help.tsx
++++ b/frontend/src/modules/help.tsx
+@@ -74,7 +74,7 @@ const DOCS: [string, ReactNode][] = [
+   </>],
+   ['快捷键', <T head={['按键', '功能']} rows={KEYS.map(([a, b]) => [a, b])} />],
+   ['常见问题', <>
+-    <P>{String.raw`**提示“无法连接计算服务”。** 启动窗口被关闭了，请重新双击“启动 ControlLab.bat”。`}</P>
++    <P>{String.raw`**提示“无法连接计算服务”。** 启动窗口被关闭了，请重新双击start.bat。`}</P>
+     <P>{String.raw`**理论值与仿真值不同。** 调节时间公式是包络线近似；高阶系统或带零点的系统不满足二阶公式的条件。以数值仿真为准。`}</P>
+     <P>{String.raw`**三维画面空白。** 请在浏览器设置中打开硬件加速，或更新显卡驱动。物理仿真和曲线不受影响。`}</P>
+     <P>{String.raw`**图形看不清。** 在“设置”中调整界面缩放，或使用演示模式。`}</P>
+diff --git a/frontend/src/modules/lab.tsx b/frontend/src/modules/lab.tsx
+index 3e58021..c5d8da9 100644
+--- a/frontend/src/modules/lab.tsx
++++ b/frontend/src/modules/lab.tsx
+@@ -19,6 +19,8 @@ const EMPTY: P = {}
+ export const labParams = (p: Project, k: LabKind): P => ({ ...defaults(k), ...p.lab.params[k] })
+ const refOf = (p: Project, k: LabKind) => p.lab.ref[k] ?? LAB[k].ref.def
+ 
++const fix = (x: number) => (Math.abs(x) < 5e-4 ? 0 : x).toFixed(Math.abs(x) >= 100 ? 1 : Math.abs(x) >= 10 ? 2 : 3).replace('-', '−')
++
+ /** 由仿真记录绘制与动画同步的曲线 */
+ function useCurves(sim: Sim | null, tick: number, win: number) {
+   const c = usePalette()
+@@ -49,18 +51,21 @@ function useCurves(sim: Sim | null, tick: number, win: number) {
+     const t = pick(h.t)
+     const X = pick(h.x)
+     const n = m.plots.length + 1
+-    const gap = 0.07
++    // 手机上曲线较矮，只保留符号与单位，避免相邻纵轴标题重叠
++    const short = innerWidth < 640
++    const ttl = (x: string) => (short ? x.slice(x.indexOf(' ') + 1) : x)
++    const gap = 0.045
+     const H = (1 - gap * (n - 1)) / n
+-    const L: any = { showlegend: false, hovermode: 'x', margin: { l: 58, r: 14, t: 12, b: 40 }, xaxis: axis(c, '时间 t (s)', { range: [T0, T1], anchor: `y${n}` }), shapes: [], annotations: [] }
++    const L: any = { showlegend: false, hovermode: 'x', margin: { l: 58, r: 14, t: 12, b: 40 }, xaxis: axis(c, '时间 t (s)', { range: [T0, T1], mirror: 'all', anchor: `y${n}` }), shapes: [], annotations: [] }
+     const D: any[] = []
+     m.plots.forEach((q, i) => {
+       const y = i ? `y${i + 1}` : 'y'
+       const k = m.states[q.i].show ?? 1
+-      L['yaxis' + (i ? i + 1 : '')] = axis(c, q.label, { domain: [1 - (i + 1) * H - i * gap, 1 - i * (H + gap)] })
++      L['yaxis' + (i ? i + 1 : '')] = axis(c, ttl(q.label), { domain: [1 - (i + 1) * H - i * gap, 1 - i * (H + gap)] })
+       if (q.ref && !(sim.kind === 'msd' && sim.c.mode === 'force')) D.push({ x: t, y: pick(h.r), yaxis: y, name: '目标值', mode: 'lines', line: { color: c.muted, width: 1.5, dash: 'dash' }, hovertemplate: '目标 %{y:.4g}<extra></extra>' })
+       D.push({ x: t, y: X.map((v) => v[q.i] * k), yaxis: y, name: m.states[q.i].name, mode: 'lines', line: { color: c.s[i], width: 2.2 }, hovertemplate: `${m.states[q.i].name} %{y:.4g} ${m.states[q.i].unit}<extra></extra>` })
+     })
+-    L['yaxis' + n] = axis(c, `${m.u.name} (${m.u.unit})`, { domain: [0, H] })
++    L['yaxis' + n] = axis(c, ttl(`${m.u.name} (${m.u.unit})`), { domain: [0, H] })
+     D.push({ x: t, y: pick(h.u), yaxis: 'y' + n, name: m.u.name, mode: 'lines', line: { color: c.s[2], width: 1.8 }, hovertemplate: `${m.u.name} %{y:.4g} ${m.u.unit}<extra></extra>` })
+     return [D, L] as [any[], any]
+     // tick 表示记录已更新
+@@ -134,7 +139,7 @@ export function LabView({ p, id, api: out }: { p: Project; id: string; api?: (a:
+       raf = requestAnimationFrame(loop)
+       const s = simr.current
+       const { run, speed, prm, p } = live.current
+-      const dt = last ? Math.min(0.05, (now - last) / 1000) : 0
++      const dt = last ? Math.min(0.1, (now - last) / 1000) : 0
+       last = now
+       if (run) {
+         acc += dt * speed
+@@ -179,8 +184,8 @@ export function LabView({ p, id, api: out }: { p: Project; id: string; api?: (a:
+             <canvas ref={canvas} className="absolute inset-0 h-full w-full touch-none outline-none" aria-label={meta.title + '三维仿真画面，拖动旋转，滚轮缩放'} />
+             {err && <div className="absolute inset-x-3 top-3"><Notice tone="warn">{err}</Notice></div>}
+             <div className="num pointer-events-none absolute top-2 left-2 rounded bg-panel/85 px-2 py-1 text-xs text-ink2">
+-              {meta.states.map((s, i) => <div key={s.name} className="flex justify-between gap-3"><span>{s.name}</span><span className="text-ink">{fmt(sim.x[i] * (s.show ?? 1), 3)} {s.unit}</span></div>)}
+-              <div className="flex justify-between gap-3"><span>{meta.u.name}</span><span className="text-ink">{fmt(sim.u, 3)} {meta.u.unit}</span></div>
++              {meta.states.map((s, i) => <div key={s.name} className="flex justify-between gap-3"><span>{s.name}</span><span className="text-ink">{fix(sim.x[i] * (s.show ?? 1))} {s.unit}</span></div>)}
++              <div className="flex justify-between gap-3"><span>{meta.u.name}</span><span className="text-ink">{fix(sim.u)} {meta.u.unit}</span></div>
+             </div>
+             {(sim.tripped || sim.event) && <div className="pointer-events-none absolute inset-x-0 bottom-2 text-center"><span className="rounded bg-panel/90 px-2 py-1 text-sm text-warn">{sim.tripped ? '摆角超过 60°，线性控制律已切除，请重置' : sim.event}</span></div>}
+           </div>
+diff --git a/frontend/src/modules/nyquist.tsx b/frontend/src/modules/nyquist.tsx
+index eac5cf1..5ffa0ff 100644
+--- a/frontend/src/modules/nyquist.tsx
++++ b/frontend/src/modules/nyquist.tsx
+@@ -121,7 +121,7 @@ export default function NyquistModule() {
+   const [lw, setLw] = useState<number | null>(null)
+   const lo = d ? Math.log10(d.w[0]) : -2
+   const hi = d ? Math.log10(d.w.at(-1)) : 2
+-  const w = lw ?? (d?.margins.wc ?? d?.margins.wg ?? 1)
++  const w = lw ?? Number((d?.margins.wc ?? d?.margins.wg ?? 1).toPrecision(4))
+   const i = d ? Math.max(0, d.w.findIndex((q: number) => q >= w)) : 0
+   return (
+     <Frame
+diff --git a/frontend/src/modules/pid.tsx b/frontend/src/modules/pid.tsx
+index 5df1541..2fb855e 100644
+--- a/frontend/src/modules/pid.tsx
++++ b/frontend/src/modules/pid.tsx
+@@ -22,7 +22,7 @@ export function PidChart({ p, id }: { p: Project; id: string }) {
+     const ax = (t: string, dom: [number, number], e: any = {}) => axis(c, t, { domain: dom, ...e })
+     const L: any = {
+       showlegend: true, hovermode: 'x', margin: { l: 62, r: 18, t: 32, b: 44 }, shapes: [], annotations: [],
+-      xaxis: axis(c, '时间 t (s)', { anchor: 'y3', range: d ? [0, d.T] : undefined }),
++      xaxis: axis(c, '时间 t (s)', { mirror: 'all', anchor: 'y3', range: d ? [0, d.T] : undefined }),
+       yaxis: ax('输出 y', [0.46, 1]), yaxis2: ax('误差 e', [0.24, 0.42]), yaxis3: ax('控制量 u', [0, 0.19]),
+     }
+     if (!d) return [[], L]
+@@ -51,7 +51,7 @@ export function PidChart({ p, id }: { p: Project; id: string }) {
+     if (o.reference === 'step') {
+       L.shapes.push({ type: 'rect', xref: 'paper', x0: 0, x1: 1, yref: 'y', y0: o.setpoint * (1 - o.band), y1: o.setpoint * (1 + o.band), fillcolor: c.dark ? 'rgba(90,190,130,.12)' : 'rgba(20,120,70,.08)', line: { width: 0 }, layer: 'below' })
+       const m = d.runs[0].metrics
+-      if (m.peak != null) {
++      if (m.peak != null && d.runs[0].stability.state !== 'unstable') {
+         T.push({ x: [m.peak_time], y: [m.peak], mode: 'markers', showlegend: false, name: '峰值', marker: { size: 9, color: c.bg, line: { width: 2, color: c.s[0] } }, hovertemplate: `峰值 ${fmt(m.peak)}，t=${fmt(m.peak_time)} s<extra></extra>` })
+         L.annotations.push({ x: m.peak_time, y: m.peak, xref: 'x', yref: 'y', text: `σ=${fmt(m.overshoot, 3)}%`, showarrow: false, yshift: 14, xshift: 24, font: { size: 11, color: c.ink2 }, bgcolor: c.bg })
+       }
+@@ -107,7 +107,7 @@ export default function PidModule() {
+   const gain = (n: 'kp' | 'ki' | 'kd', tex: string) => {
+     const key = tex
+     const r = p.ranges[key] ?? { min: 0, max: upper(k[n]) }
+-    return <Slider key={n} label={key} tex={key.replace(/(\w)(\w)/, '$1_$2')} value={k[n]} min={r.min} max={r.max} onChange={(v) => set({ [n]: v }, 'pid-' + n)} onRange={(min, max) => up({ ranges: { ...p.ranges, [key]: { min, max } } })} />
++    return <Slider key={n} auto={!p.ranges[key]} label={key} tex={key.replace(/(\w)(\w)/, '$1_$2')} value={k[n]} min={r.min} max={r.max} onChange={(v) => set({ [n]: v }, 'pid-' + n)} onRange={(min, max) => up({ ranges: { ...p.ranges, [key]: { min, max } } })} />
+   }
+   return (
+     <Frame
+@@ -128,7 +128,7 @@ export default function PidModule() {
+                 <Check on={o.d_on_measurement} onChange={(v) => so({ d_on_measurement: v })}>微分先行（仅对测量值微分）</Check>
+               </>
+             )}
+-            <div className="flex gap-2 pt-1">
++            <div className="flex flex-wrap gap-2 pt-1">
+               <Button disabled={!!busy} onClick={() => void tune('zn')} title="齐格勒-尼科尔斯临界比例度法"><Wand2 size={14} />{busy === 'zn' ? '计算中…' : '临界比例度法'}</Button>
+               <Button disabled={!!busy} onClick={() => void tune('itae')} title="以 ITAE 指标数值寻优"><Wand2 size={14} />{busy === 'itae' ? '寻优中…' : 'ITAE 寻优'}</Button>
+             </div>
+@@ -138,7 +138,8 @@ export default function PidModule() {
+             {r0 && (
+               <>
+                 <StabilityRow s={r0.stability} />
+-                {o.reference === 'step' && (
++                {r0.stability.state === 'unstable' && <Notice tone="warn">闭环不稳定，响应发散，超调量和调节时间没有意义。</Notice>}
++                {o.reference === 'step' && r0.stability.state !== 'unstable' && (
+                   <>
+                     <Metric name="超调量 σ%" value={fmt(m.overshoot)} unit="%" />
+                     <Metric name="上升时间 tr（10%～90%）" value={fmt(m.rise_time)} unit="s" />
+diff --git a/frontend/src/modules/routh.tsx b/frontend/src/modules/routh.tsx
+index fd56c5f..fcc52f5 100644
+--- a/frontend/src/modules/routh.tsx
++++ b/frontend/src/modules/routh.tsx
+@@ -157,7 +157,7 @@ export default function RouthModule() {
+       toast('error', (e as Error).message)
+     }
+   }
+-  const apply = () => txt.trim() && txt !== p.routh.text && up({ routh: { text: txt } })
++  const apply = () => txt.trim() && txt !== p.routh.text && up({ routh: { text: txt }, ranges: {} })
+   return (
+     <Frame
+       module="routh"
+@@ -216,7 +216,7 @@ export default function RouthModule() {
+             <Section title="参数">
+               {names.map((x) => (
+                 <div key={x}>
+-                  <Slider label={paramText(x)} tex={paramTex(x)} value={p.routh.params[x] ?? 1} {...(p.ranges[x] ?? defaultRange(x, p.routh.params[x] ?? 1))} onChange={(v) => up({ routh: { params: { ...p.routh.params, [x]: v } } }, 'routh-' + x)} onRange={(min, max) => up({ ranges: { ...p.ranges, [x]: { min, max } } })} />
++                  <Slider auto={!p.ranges['routh:' + x]} label={paramText(x)} tex={paramTex(x)} value={p.routh.params[x] ?? 1} {...(p.ranges['routh:' + x] ?? defaultRange(x, p.routh.params[x] ?? 1))} onChange={(v) => up({ routh: { params: { ...p.routh.params, [x]: v } } }, 'routh-' + x)} onRange={(min, max) => up({ ranges: { ...p.ranges, ['routh:' + x]: { min, max } } })} />
+                   <Check on={free.includes(x)} onChange={(v) => up({ routh: { free: v ? [...free, x] : free.filter((q) => q !== x) } })}>在表中保留符号 {paramText(x)}</Check>
+                 </div>
+               ))}
+diff --git a/frontend/src/modules/tf.tsx b/frontend/src/modules/tf.tsx
+index 1387f51..19663c4 100644
+--- a/frontend/src/modules/tf.tsx
++++ b/frontend/src/modules/tf.tsx
+@@ -150,7 +150,7 @@ export default function TfModule() {
+                 <label className="flex flex-col gap-1 sm:flex-row sm:items-start">
+                   <span className="w-16 shrink-0 text-md leading-10 text-ink2">G(s) =</span>
+                   <div className="min-w-0 flex-1">
+-                    <ExprInput big label="开环传递函数 G(s)" field="expr" value={sys.expr} onCommit={(expr) => up({ system: { expr } })} placeholder="例如 K/[s(s+30)]" />
++                    <ExprInput big label="开环传递函数 G(s)" field="expr" value={sys.expr} onCommit={(expr) => up({ system: { expr }, ranges: {} })} placeholder="例如 K/[s(s+30)]" />
+                   </div>
+                 </label>
+               ) : (
+@@ -166,7 +166,7 @@ export default function TfModule() {
+                 <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-sm">
+                   <span className="text-ink3">常用系统</span>
+                   {LIB.map(([t, e]) => (
+-                    <button key={t} type="button" className="text-accent hover:underline" title={e} onClick={() => up({ system: { mode: 'expr', expr: e, h: '1', params: { K: 10, wn: 5, zeta: 0.5 } } })}>
++                    <button key={t} type="button" className="text-accent hover:underline" title={e} onClick={() => up({ system: { mode: 'expr', expr: e, h: '1', params: { K: 10, wn: 5, zeta: 0.5 } }, ranges: {} })}>
+                       {t}
+                     </button>
+                   ))}
+diff --git a/frontend/src/store/project.ts b/frontend/src/store/project.ts
+index 565d338..81807cd 100644
+--- a/frontend/src/store/project.ts
++++ b/frontend/src/store/project.ts
+@@ -3,17 +3,17 @@ import type { Project } from '../lib/types'
+ 
+ export const DEFAULT: Project = {
+   system: { mode: 'expr', expr: 'K/[s(s+30)]', num: 'K', den: '1, 30, 0', zeros: '', poles: '0, -30', gain: 'K', h: '1', params: { K: 400 } },
+-  ranges: { K: { min: 0, max: 2000 } },
++  ranges: { K: { min: 0, max: 2000 }, 'routh:K': { min: -10, max: 100 } },
+   time: { source: 'system', std: { zeta: 0.5, wn: 5, k: 1 }, input: 'step', amplitude: 1, omega: 1, expr: 'u(t)-u(t-2)', band: 0.02, duration: 0, loop: 'closed', compare: [] },
+   rlocus: { param: null, kstar: 1 },
+   bode: { target: 'open' },
+   routh: { text: 's^3+6s^2+11s+6+K', params: { K: 10 }, free: null },
+   pid: {
+     type: 'PI',
+-    c: { kp: 200, ki: 400, kd: 0, n: 100 },
++    c: { kp: 1, ki: 2, kd: 0, n: 100 },
+     opt: {
+-      setpoint: 1, reference: 'step', period: 4, band: 0.02, duration: 0, disturbance_on: false, disturbance: 20, disturbance_time: 1, disturbance_at: 'input',
+-      noise_on: false, noise: 0.01, seed: 1, saturation_on: false, umax: 100, umin: -100, antiwindup: 'none', tt: 0, d_on_measurement: false,
++      setpoint: 1, reference: 'step', period: 4, band: 0.02, duration: 0, disturbance_on: false, disturbance: 0.2, disturbance_time: 2, disturbance_at: 'input',
++      noise_on: false, noise: 0.01, seed: 1, saturation_on: false, umax: 1, umin: -1, antiwindup: 'none', tt: 0, d_on_measurement: false,
+     },
+     schemes: [],
+   },
+diff --git a/install.bat b/install.bat
+new file mode 100644
+index 0000000..5297a86
+--- /dev/null
++++ b/install.bat
+@@ -0,0 +1,33 @@
++@echo off
++setlocal
++cd /d "%~dp0"
++chcp 65001 >nul
++title ControlLab Setup
++set "PYTHONUTF8=1"
++if exist "runtime\python.exe" (
++  "runtime\python.exe" -s -E "scripts\setup_check.py"
++  goto finish
++)
++set "PY="
++where py >nul 2>nul && set "PY=py -3"
++if not defined PY where python >nul 2>nul && set "PY=python"
++if not defined PY goto nopython
++%PY% -c "import sys; sys.exit(sys.version_info < (3, 11))"
++if errorlevel 1 goto nopython
++type "scripts\msg_installing.txt"
++echo.
++if not exist "backend\.venv\Scripts\python.exe" %PY% -m venv "backend\.venv"
++if errorlevel 1 goto failed
++"backend\.venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r "backend\requirements.txt"
++if errorlevel 1 goto failed
++"backend\.venv\Scripts\python.exe" "scripts\setup_check.py"
++goto finish
++:nopython
++type "scripts\msg_no_python.txt"
++echo.
++goto finish
++:failed
++type "scripts\msg_failed.txt"
++echo.
++:finish
++if not "%~1"=="/q" pause
+diff --git a/scripts/build.bat b/scripts/build.bat
+new file mode 100644
+index 0000000..31edf53
+--- /dev/null
++++ b/scripts/build.bat
+@@ -0,0 +1,9 @@
++@echo off
++setlocal
++cd /d "%~dp0\..\frontend"
++chcp 65001 >nul
++call npm ci
++if errorlevel 1 goto end
++call npm run build
++:end
++pause
+diff --git a/scripts/build_portable.py b/scripts/build_portable.py
+new file mode 100644
+index 0000000..96a398d
+--- /dev/null
++++ b/scripts/build_portable.py
+@@ -0,0 +1,51 @@
++"""制作 Windows 便携版：官方 Python（NuGet 包）+ 已解压的依赖 + 已构建的前端，解压即用、全程离线。
++
++用法：python scripts/build_portable.py 输出目录   （需要联网、uv，以及已执行过 npm run build）
++可在 Windows、Linux、macOS 上运行。
++"""
++import io
++import shutil
++import subprocess
++import sys
++import urllib.request
++import zipfile
++from pathlib import Path
++
++PY = "3.13.17"
++ROOT = Path(__file__).resolve().parents[1]
++out = Path(sys.argv[1]).resolve()
++dst = out / "ControlLab"
++if dst.exists():
++    sys.exit(f"{dst} 已存在，请先移走")
++dst.mkdir(parents=True)
++
++print("下载 Python", PY)
++z = zipfile.ZipFile(io.BytesIO(urllib.request.urlopen(f"https://api.nuget.org/v3-flatcontainer/python/{PY}/python.{PY}.nupkg").read()))
++rt = dst / "runtime"
++SKIP = ("Lib/test/", "Lib/idlelib/", "Lib/ensurepip/", "Lib/turtledemo/", "Lib/tkinter/", "Lib/lib2to3/", "include/", "libs/", "Lib/site-packages/")
++for n in z.namelist():
++    if n.startswith("tools/") and not n.endswith("/") and not n[6:].startswith(SKIP):
++        p = rt / n[6:]
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_bytes(z.read(n))
++print("安装依赖")
++sp = rt / "Lib" / "site-packages"
++subprocess.run(["uv", "pip", "install", "-q", "--python-platform", "x86_64-pc-windows-msvc", "--python-version", "3.13", "--only-binary", ":all:",
++                "--target", str(sp), "-r", str(ROOT / "backend/requirements.txt")], check=True)
++for pat in ("numpy/**/tests", "scipy/**/tests", "sympy/**/tests", "**/__pycache__"):
++    for p in sorted(sp.glob(pat), reverse=True):
++        if p.is_dir():
++            shutil.rmtree(p)
++ign = shutil.ignore_patterns("__pycache__", ".venv", ".pytest_cache", "tests", "requirements-dev.txt")
++shutil.copytree(ROOT / "backend", dst / "backend", ignore=ign)
++shutil.copytree(ROOT / "frontend/dist", dst / "frontend/dist")
++shutil.copytree(ROOT / "docs", dst / "docs")
++shutil.copytree(ROOT / "scripts", dst / "scripts", ignore=shutil.ignore_patterns("build*", "make*", "__pycache__"))
++for f in ("start.bat", "install.bat", "README.md"):
++    shutil.copy2(ROOT / f, dst / f)
++print("压缩")
++files = [p for p in dst.rglob("*") if p.is_file()]
++with zipfile.ZipFile(out / "ControlLab-Windows便携版.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=9) as f:
++    for p in files:
++        f.write(p, p.relative_to(out))
++print("完成：", len(files), "个文件，", (out / "ControlLab-Windows便携版.zip").stat().st_size // 2**20, "MB")
+diff --git a/scripts/controllab.ico b/scripts/controllab.ico
+new file mode 100644
+index 0000000..555894a
+Binary files /dev/null and b/scripts/controllab.ico differ
+diff --git a/scripts/msg_failed.txt b/scripts/msg_failed.txt
+new file mode 100644
+index 0000000..9c95a65
+--- /dev/null
++++ b/scripts/msg_failed.txt
+@@ -0,0 +1,2 @@
++安装没有完成。请检查网络后重新运行 install.bat，已下载的部分不会丢失。
++国内网络较慢时，可先执行：pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+diff --git a/scripts/msg_installing.txt b/scripts/msg_installing.txt
+new file mode 100644
+index 0000000..b42b205
+--- /dev/null
++++ b/scripts/msg_installing.txt
+@@ -0,0 +1,2 @@
++正在安装运行环境。这一步需要联网下载 Python 组件，约 100 MB，请耐心等待。
++安装完成后可以完全离线使用。
+diff --git a/scripts/msg_no_python.txt b/scripts/msg_no_python.txt
+new file mode 100644
+index 0000000..3bd48e9
+--- /dev/null
++++ b/scripts/msg_no_python.txt
+@@ -0,0 +1,3 @@
++没有找到 Python 3.11 或更高版本。
++推荐下载自带运行环境的 Windows 便携版，无需安装 Python。
++也可以从 https://www.python.org/downloads/ 安装 Python（勾选 Add python.exe to PATH），再重新运行 install.bat。
+diff --git a/scripts/msg_not_installed.txt b/scripts/msg_not_installed.txt
+new file mode 100644
+index 0000000..90f7f59
+--- /dev/null
++++ b/scripts/msg_not_installed.txt
+@@ -0,0 +1 @@
++还没有安装。请先双击同一文件夹中的 install.bat。
+diff --git a/scripts/setup_check.py b/scripts/setup_check.py
+new file mode 100644
+index 0000000..4ca538f
+--- /dev/null
++++ b/scripts/setup_check.py
+@@ -0,0 +1,50 @@
++"""安装后的自检与桌面快捷方式。由 install.bat 调用。"""
++import base64
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "backend"))
++sys.stdout.reconfigure(encoding="utf-8", errors="replace")
++
++
++def check() -> None:
++    if sys.version_info < (3, 11):
++        raise RuntimeError(f"需要 Python 3.11 或更高版本，当前为 {sys.version.split()[0]}")
++    from app.core.system import System
++    from app.core import rlocus, timeresp as T
++    s = System.from_spec({"mode": "expr", "expr": "K/[s(s+30)]", "h": "1", "params": {"K": 400}})
++    m = T.analyze(*s.closed, {"input": "step", "band": 0.02})["metrics"]
++    assert abs(m["overshoot"] - 2.8375) < 1e-3, m
++    s = System.from_spec({"mode": "expr", "expr": "K/[(s+1)(s+2)(s+3)]", "h": "1", "params": {"K": 1}})
++    assert abs(rlocus.analyze(s)["crossings"][0]["K"] - 60) < 1e-6
++    from app import main, report  # noqa: F401  确认网页服务与 Word 组件可以导入
++    if not (ROOT / "frontend/dist/index.html").is_file():
++        raise RuntimeError("缺少界面文件 frontend/dist，请运行 scripts\\build.bat（需要 Node.js）")
++
++
++def shortcut() -> None:
++    q = lambda p: str(p).replace("'", "''")
++    ps = (f"$w=New-Object -ComObject WScript.Shell;$s=$w.CreateShortcut([IO.Path]::Combine([Environment]::GetFolderPath('Desktop'),'ControlLab.lnk'));"
++          f"$s.TargetPath='{q(ROOT / 'start.bat')}';$s.WorkingDirectory='{q(ROOT)}';$s.IconLocation='{q(ROOT / 'scripts' / 'controllab.ico')}';$s.Save();[Console]::OutputEncoding=[Text.Encoding]::UTF8;$s.FullName")
++    r = subprocess.run(["powershell", "-NoProfile", "-EncodedCommand", base64.b64encode(ps.encode("utf-16-le")).decode()], check=True, capture_output=True, timeout=60)
++    if not Path(r.stdout.decode("utf-8", "replace").strip().lstrip("\ufeff") or "?").is_file():
++        raise RuntimeError("快捷方式没有生成")
++
++
++if __name__ == "__main__":
++    print("正在自检计算内核与界面文件……", flush=True)
++    try:
++        check()
++    except Exception as e:
++        print(f"自检未通过：{e}")
++        sys.exit(1)
++    print("自检通过。")
++    if sys.platform == "win32":
++        try:
++            shortcut()
++            print("已在桌面创建快捷方式 ControlLab。")
++        except Exception:
++            print("没有创建桌面快捷方式，可以直接双击 start.bat 启动。")
++    print("安装完成，双击 start.bat 即可使用。")
+diff --git a/start.bat b/start.bat
+new file mode 100644
+index 0000000..8115052
+--- /dev/null
++++ b/start.bat
+@@ -0,0 +1,21 @@
++@echo off
++setlocal
++cd /d "%~dp0"
++chcp 65001 >nul
++title ControlLab
++set "PYTHONUTF8=1"
++set "PYTHONDONTWRITEBYTECODE="
++if exist "runtime\python.exe" (
++  "runtime\python.exe" -s -E "backend\launcher.py" %*
++  goto done
++)
++if exist "backend\.venv\Scripts\python.exe" (
++  "backend\.venv\Scripts\python.exe" "backend\launcher.py" %*
++  goto done
++)
++type "scripts\msg_not_installed.txt"
++echo.
++pause
++exit /b 1
++:done
++if errorlevel 1 pause

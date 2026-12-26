@@ -1,0 +1,542 @@
+commit 3cd9c366bf4632a7335de199645a70c9dc9d5cb3
+Date: 2026-12-23T02:47:38+00:00
+
+docs: 移交本机 Claude Code，补充交接说明、原始需求与 Windows 开发脚本
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GhTnpBpiqFecARdZTaDhE8
+
+---
+ CLAUDE.md                      |  23 ++--
+ PROGRESS.md                    |   2 +-
+ backend/tests/test_launcher.py |   5 +-
+ docs/交接说明.md               |  66 ++++++++++++
+ docs/原始需求.md               | 232 +++++++++++++++++++++++++++++++++++++++++
+ frontend/e2e/check.mjs         |   8 +-
+ frontend/e2e/shots.mjs         |   2 +-
+ frontend/vite.config.ts        |   2 +-
+ scripts/build_portable.py      |  13 ++-
+ scripts/dev_setup.bat          |  20 ++++
+ 10 files changed, 354 insertions(+), 19 deletions(-)
+
+diff --git a/CLAUDE.md b/CLAUDE.md
+index c4c6d96..5e03e52 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -1,15 +1,22 @@
+ # ControlLab 开发约定
+ 
+-自动控制原理仿真与教学软件，本机离线运行。先读 PROGRESS.md 和 ARCHITECTURE.md。
++自动控制原理仿真与教学软件，本机离线运行。进度见 PROGRESS.md，结构见 ARCHITECTURE.md，用户原始需求见 docs/原始需求.md。
+ 
+-## 命令（Linux/macOS；Windows 用 `.venv\Scripts\python`）
++项目经过、用户要求、待办和注意事项：
+ 
+-- 后端环境：`cd backend && python -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt`
+-- 启动：`python backend/launcher.py`；开发：`uvicorn app.main:app --port 8765 --reload`，前端 `npm run dev`
+-- 测试：`cd backend && .venv/bin/python -m pytest -q -n 4`；`cd frontend && npm test`；`npm run build`（含类型检查）
+-- 端到端：用独立的 `CONTROLLAB_DATA` 启动后端，再 `node frontend/e2e/check.mjs`（只测主流程加 `flow`；地址用环境变量 `URL_`）
+-- 截图：`node frontend/e2e/shots.mjs 输出目录 宽 高 light|dark sim|teach 模块…`
+-- 便携包：`python scripts/build_portable.py 输出目录`
++@docs/交接说明.md
++
++## 命令（Windows，在工程根目录执行）
++
++- 准备开发环境：`scripts\dev_setup.bat /q`（首次，需联网）
++- 启动软件：`.\start.bat`；测试实例：设置 `CONTROLLAB_DATA` 为临时目录后 `backend\.venv\Scripts\python backend\launcher.py --no-browser --port 18700`
++- 后端测试：`cd backend`，`.venv\Scripts\python -m pytest -q -n 4`
++- 前端：`cd frontend`，`npm run build`（含类型检查），`npm test`；热更新用 `npm run dev`（后端需在 18650 运行）
++- 端到端：先启动测试实例，设置 `URL_=http://127.0.0.1:18700/`，再 `node frontend\e2e\check.mjs`（只测主流程加 `flow`）。**会写入数据，不要对用户正在使用的实例运行**
++- 截图：`node frontend\e2e\shots.mjs 输出目录 宽 高 light|dark sim|teach 模块…`，同样用 `URL_` 指定地址
++- 便携包：`backend\.venv\Scripts\python scripts\build_portable.py 输出目录`（仅在用户要分享给别人时需要）
++
++Linux/macOS 上把 `.venv\Scripts\python` 换成 `.venv/bin/python`。
+ 
+ ## 必须遵守
+ 
+diff --git a/PROGRESS.md b/PROGRESS.md
+index b023052..2b13adc 100644
+--- a/PROGRESS.md
++++ b/PROGRESS.md
+@@ -21,7 +21,7 @@
+ | 类型检查与构建 | 通过 |
+ | 浏览器端到端 | 全部通过：11 个页面点击遍历、9 个教学模式、28 项主流程 |
+ | 截图检查 | 1080P、2K、4K、手机宽度，浅色与深色 |
+-| Windows 脚本 | 在 Wine 9 中用 Windows 版 Python 3.13 运行，路径含中文和空格，主流程通过 |
++| Windows 测试 | 后端 202 项用 Windows 版 Python 在 Wine 9 中通过；启动脚本也在其中运行，路径含中文和空格，主流程通过 |
+ 
+ 验证基准：K/[s(s+30)] 在 K=400 时超调 2.84%；K=100 为过阻尼，±2% 调节时间 1.065 s；K/[(s+1)(s+2)(s+3)] 临界增益 60。
+ 
+diff --git a/backend/tests/test_launcher.py b/backend/tests/test_launcher.py
+index a6b2877..fd3e930 100644
+--- a/backend/tests/test_launcher.py
++++ b/backend/tests/test_launcher.py
+@@ -11,6 +11,7 @@ from pathlib import Path
+ 
+ import pytest
+ 
++WIN = sys.platform == "win32"  # Windows 不能向单个子进程发送 Ctrl+C，只能直接结束
+ ROOT = Path(__file__).resolve().parents[2]
+ pytestmark = pytest.mark.skipif(not (ROOT / "frontend/dist/index.html").is_file(), reason="需要先构建前端")
+ 
+@@ -37,7 +38,7 @@ def wait_port(data, p, t=40):
+ 
+ def stop(p):
+     if p.poll() is None:
+-        p.send_signal(signal.SIGINT)
++        p.terminate() if WIN else p.send_signal(signal.SIGINT)
+         p.wait(15)
+ 
+ 
+@@ -62,6 +63,8 @@ def test_second_start_reuses_when_default_port_taken(tmp_path, busy):
+         assert a.poll() is None
+     finally:
+         stop(a)
++    if WIN:
++        return
+     assert not (tmp_path / "running.json").exists()
+     assert re.search("启动 .*服务已停止", (tmp_path / "logs/controllab.log").read_text("utf-8"), re.S)
+ 
+diff --git a/docs/交接说明.md b/docs/交接说明.md
+new file mode 100644
+index 0000000..353eeb8
+--- /dev/null
++++ b/docs/交接说明.md
+@@ -0,0 +1,66 @@
++# 交接说明
++
++写给接手本项目的 Claude Code。读完本文即可继续工作，不需要之前的聊天记录。
++
++## 一、来龙去脉
++
++- 2026-12-22：用户提出需求（全文见 [原始需求](原始需求.md)），在云端从零开发，当天完成 1.0.0，并在用户的 Windows 11 电脑上实测通过。
++- 1.0.1：修复实测问题（联网分享按钮、方向箭头、报告指标、运行日志）。
++- 2026-12-23，1.0.2：逐条复查需求，补上两级超前校正等。
++- 1.0.3：修复端口被 RoboTrack 占用时重复启动的问题。
++- 同日，用户决定把项目整体转到本机 Claude Code，原因是反复下载安装包太麻烦，希望直接在电脑上修改和运行。**此后以本机这份工程为准，云端不再更新。**
++
++各版本的细节见 `PROGRESS.md` 和 `git log`。
++
++## 二、用户的要求
++
++- 使用简体中文沟通，回答简短，先说结果。
++- 普通技术问题自行解决并持续推进，不要每一步都停下来问。
++- 不接受简化版、假数据、预设动画，不允许删功能。教学解题模式最重要。
++- 不想再下载安装包。修改后直接在这台电脑上构建、测试、启动给用户看。
++- 如实说明哪些已测试、哪些没有。
++
++需要先问用户的事：安装系统级软件（如 Node.js）、删除或覆盖用户的文件、结束不是你启动的程序、把代码或数据传到外部。
++
++## 三、这份工程里有什么
++
++| 位置 | 内容 | 是否纳入 git |
++| --- | --- | --- |
++| `backend/` `frontend/` `scripts/` `docs/` | 源代码、测试、文档 | 是 |
++| `frontend/dist/` | 已构建的界面 | 否，用 `npm run build` 生成 |
++| `runtime/` | Windows 版 Python 3.13 和运行依赖，双击 `start.bat` 即用 | 否 |
++| `data/` | 用户的项目、历史、日志 | 否，**不要删除** |
++| `backend/.venv/` | 开发环境，由 `scripts\dev_setup.bat` 创建 | 否 |
++
++## 四、第一次接手时
++
++1. 运行 `git status` 和 `git log --oneline`，确认工作区干净。
++2. 运行 `scripts\dev_setup.bat /q`（需联网），创建测试环境并安装前端依赖。只改后端不需要 Node.js；改界面需要 Node.js 22 以上，没有时先征得用户同意再安装。
++3. 运行后端测试，确认全部通过。
++4. 双击或运行 `start.bat`，确认软件可用。
++
++## 五、日常修改流程
++
++1. 改代码，为修复的问题补测试。
++2. 改了界面就 `npm run build`；改了后端需要重启软件，`start.bat` 不会热更新。
++3. 运行相关测试，发布前运行全部测试和端到端检查。
++4. 更新 `PROGRESS.md`。发布时同步修改 `backend/app/__init__.py`、`frontend/package.json` 的版本号。
++5. 用 git 提交。目前没有远程仓库，不要自行创建或推送。
++
++开发时用独立的数据目录启动测试实例，避免写入用户的数据，例如先设置 `CONTROLLAB_DATA` 为临时目录，再加 `--port 18700`。
++
++## 六、待办与未确认事项
++
++- [ ] 1.0.1 至 1.0.3 没有在真实 Windows 上完整测试过。先运行全部测试和端到端检查。
++- [ ] 1.0.0 实测中服务有两次自行退出（12-22 约 21:37、12-23 约 10:26），原因未查明，最可能是启动窗口被关闭。1.0.1 起 `data\logs\controllab.log` 记录启动与退出原因，再次出现时先看日志。
++- [ ] 用 Microsoft Word 窗口直接查看导出的报告；此前只转成 PDF 检查过。
++- [ ] 可选的新功能，做之前先问用户：时滞环节、离散系统、状态空间输入。
++
++## 七、容易踩的坑
++
++- 这台电脑上的 RoboTrack 使用 8765 端口，ControlLab 默认端口为 18650。不要关闭 RoboTrack。
++- 同一数据目录只允许运行一个实例，由 `data\running.lock` 的系统文件锁保证。启动后立即退出并提示“已经在运行”属于正常行为。
++- 在部分终端里 `install.bat` 会提示找不到命令，写成 `.\install.bat` 即可。
++- 端到端检查用本机 Chrome。只有 Edge 时，把环境变量 `CHROME` 设为 `msedge.exe` 的完整路径。
++- Plotly 箭头尾段过短时不会绘制；图表卸载要等绘制完成后再清理。这两处代码有注释，不要改回去。
++- 连续两次修改同一参数间隔很短时，会合并为一次撤销，自动化测试中要留间隔。
+diff --git a/docs/原始需求.md b/docs/原始需求.md
+new file mode 100644
+index 0000000..c9a3de9
+--- /dev/null
++++ b/docs/原始需求.md
+@@ -0,0 +1,232 @@
++# 用户原始需求（2026-12-22，原文）
++
++你现在是一名资深全栈开发工程师、自动控制理论专家、科学计算工程师和专业UI/UX设计师。
++
++请从零开始独立开发一套完整的自动控制原理交互式仿真与教学平台。
++
++项目名称：ControlLab
++中文名称：控制系统交互式仿真实验室
++
++我的目标是打造一款具有专业科学计算能力、优秀交互体验和精致视觉设计的网页版控制系统仿真软件。
++
++请充分发挥你的编程能力和设计能力，直接动手开发，不要只给我提供代码片段或开发建议。
++
++## 一、技术架构
++
++前端：React + TypeScript + Vite、Tailwind CSS、Zustand、Plotly.js 或 ECharts、Three.js、KaTeX 数学公式渲染、Lucide Icons、Framer Motion
++
++后端：Python、FastAPI、NumPy、SciPy、SymPy、python-control、SQLite
++
++根据实际开发需要，可以自主调整技术选型。
++
++要求在Windows环境下本地运行。不依赖付费API，核心功能支持离线运行。
++
++## 二、UI设计要求
++
++参考 MATLAB、Linear、Apple、专业科学计算软件的设计理念，打造具有现代感的专业工程软件界面。
++
++1. 默认采用精致的浅色主题，同时支持深色模式。
++2. 左侧为可折叠的功能导航栏。
++3. 顶部为项目管理、保存、导入、导出等工具栏。
++4. 中央为主要数学图表和仿真区域。
++5. 右侧为参数调节及系统性能指标面板。
++6. 底部为可展开的公式推导和计算过程区域。
++7. 支持面板自由调整大小。
++8. 使用统一的字体、间距、圆角与颜色规范。
++9. 所有界面使用简体中文。
++10. 数学公式必须以专业数学排版方式展示。
++11. 曲线必须高清、清晰，坐标轴和单位完整。
++12. 避免廉价的AI网页风格，避免大面积渐变色、过度发光、无意义的装饰和大量重复卡片。
++13. 页面应当像真正成熟的桌面工程软件。
++14. 适配1080P、2K、4K显示器及移动设备。
++
++## 三、传递函数编辑器
++
++支持用户输入任意常见的有理传递函数，例如：
++
++- G(s)=K/[s(s+30)]
++- G(s)=K/[(s+1)(s+2)(s+3)]
++- G(s)=100/(s²+10s+100)
++
++支持：
++
++1. 数学表达式输入。
++2. 分子分母系数输入。
++3. 零极点增益形式输入。
++4. 实时数学公式预览。
++5. 自动因式分解。
++6. 零极点计算。
++7. 单位负反馈和非单位反馈。
++8. 开环、闭环传递函数转换。
++9. 参数变量自动识别并生成滑块。
++10. 历史记录及常用系统收藏。
++11. 安全解析数学表达式，禁止直接执行用户输入的代码。
++
++## 四、时域分析模块
++
++实现：单位阶跃响应、单位脉冲响应、单位斜坡响应、正弦信号响应、自定义输入信号、多个系统响应曲线对比
++
++自动计算：自然频率、阻尼比、阻尼振荡频率、上升时间、峰值时间、最大超调量、调节时间、稳态误差、闭环极点、系统稳定性
++
++支持±2%和±5%误差带切换。
++
++在图中直接标注峰值、超调量、调节时间、稳态值和误差带。
++
++允许实时拖动阻尼比、自然频率和增益，观察欠阻尼、临界阻尼、过阻尼的动态变化。
++
++严格区分理论近似值和数值仿真结果。对于不适用的计算公式，不得强行套用。
++
++## 五、根轨迹分析模块
++
++实现完整的根轨迹绘制功能。包括：
++
++1. 开环零点与极点。
++2. 根轨迹分支。
++3. 实轴根轨迹区间。
++4. 渐近线及渐近线中心。
++5. 分离点与汇合点。
++6. 出射角与入射角。
++7. 根轨迹与虚轴交点。
++8. 系统稳定的K值范围。
++9. 等阻尼比线和等自然频率圆。
++10. 根轨迹运动方向。
++
++重点功能：提供K值实时调节滑块。拖动K值时，同时动态更新：闭环极点位置、根轨迹上的当前位置、单位阶跃响应曲线、系统稳定性、超调量、调节时间
++
++支持点击根轨迹上的位置，反向计算对应的增益K。
++
++提供根轨迹绘制的分步教学动画，按照教材中的绘制法则逐步显示。
++
++## 六、频域分析模块
++
++实现专业的伯德图分析。包括：对数幅频特性、相频特性、精确曲线、渐近线、转折频率、穿越频率、相位交叉频率、幅值裕度、相位裕度、各频段斜率标注
++
++支持将传递函数拆分为：比例环节、积分环节、微分环节、惯性环节、一阶微分环节、振荡环节
++
++每个环节可以单独显示或隐藏。
++
++提供分步绘图模式，让用户能够观察每一个环节如何叠加形成最终伯德图。
++
++实现奈奎斯特曲线和稳定性分析，正确处理虚轴极点及特殊情况。
++
++## 七、劳斯稳定判据
++
++用户输入特征方程后：
++
++1. 自动排列多项式系数。
++2. 自动生成劳斯表。
++3. 展示每一个元素的计算公式。
++4. 高亮第一列符号变化。
++5. 判断右半平面极点数量。
++6. 判断系统稳定性。
++7. 支持含参数K的稳定范围求解。
++8. 正确处理首列为零和整行全零的特殊情况。
++
++支持逐步播放计算过程。
++
++## 八、PID控制实验室
++
++实现交互式PID控制器。提供：P控制、PI控制、PD控制、PID控制
++
++支持实时拖动Kp、Ki、Kd参数。
++
++同时展示：目标值、实际输出、误差信号、控制器输出、超调量、调节时间、稳态误差
++
++支持：外部扰动、测量噪声、执行器饱和、积分抗饱和、参数方案保存、多组PID参数对比
++
++## 九、3D物理仿真实验室
++
++使用Three.js开发具有真实物理运动的实验场景。至少包含以下实验：
++
++1. 一级倒立摆
++2. 直流电机调速
++3. 弹簧质量阻尼系统
++4. 水箱液位控制
++5. 小球平衡梁系统
++
++要求：
++
++- 使用真实的数学模型和微分方程。
++- 采用合理的数值积分算法。
++- 动画由仿真计算结果驱动。
++- 允许实时修改物理参数和控制器参数。
++- 支持施加外部扰动。
++- 支持暂停、继续、重置、慢动作。
++- 同步显示物理运动和响应曲线。
++- 支持鼠标旋转、缩放和观察。
++- 具有合理的材质、光照和阴影。
++
++禁止使用预设动画伪装成物理仿真。
++
++## 十、控制系统校正
++
++实现：
++
++1. 超前校正。
++2. 滞后校正。
++3. 滞后超前校正。
++4. 串联校正器设计。
++
++允许用户输入期望相位裕度、穿越频率、稳态误差等性能指标。
++
++自动展示：校正前系统性能、校正器设计过程、校正器传递函数、校正前后伯德图对比、校正前后阶跃响应对比、校正前后性能指标对比
++
++若设计条件无法满足，应当明确说明原因。
++
++## 十一、教学与解题模式
++
++这是整个项目非常重要的功能。所有计算模块均提供两种模式：
++
++1. 工程仿真模式
++2. 教学解题模式
++
++教学解题模式必须包含：已知条件、所用公式、公式推导、数据代入、中间计算过程、最终答案、对应图像、易错点提示
++
++按照中国大学自动控制原理课程的期末考试卷面作答方式进行排版。
++
++提供逐步展开功能，每次点击下一步，显示下一行计算过程。
++
++公式推导尽量采用SymPy及明确的数学规则生成，不得依靠虚构计算过程。
++
++## 十二、内置经典例题
++
++至少内置30道不同类型的经典例题。必须包含以下例题：
++
++- 例题1：单位负反馈系统 G(s)=K/(s²+30s)，分别取K=100与K=400，求超调量及±2%误差带下的调节时间。
++- 例题2：单位负反馈系统 G(s)=K/[(s+1)(s+2)(s+3)]，绘制根轨迹并求系统稳定的K值范围。
++- 例题3：典型二阶系统阻尼比变化实验。
++- 例题4：PID控制直流电机调速实验。
++- 例题5：串联超前校正设计实验。
++
++每道例题支持一键载入仿真，查看完整计算过程及交互式图像。
++
++## 十三、其他功能
++
++项目保存与加载、自动保存、撤销与重做、PNG、SVG、PDF图表导出、Word或PDF实验报告导出、CSV仿真数据导出、JSON项目文件导入导出、全屏演示模式、中文帮助文档、快捷键、本地历史记录
++
++## 十四、开发与验收要求
++
++1. 直接在当前项目目录创建完整工程。
++2. 首先建立开发计划和任务清单。
++3. 将开发进度持续记录到PROGRESS.md。
++4. 将架构设计记录到ARCHITECTURE.md。
++5. 将后续开发注意事项记录到CLAUDE.md。
++6. 按照模块自主连续开发。
++7. 优先打通传递函数、时域分析、根轨迹、伯德图和PID控制，再开发高级模块。
++8. 每完成一个模块必须进行功能测试。
++9. 使用已知解析解验证数值计算的准确性。
++10. 自动进行前端构建、类型检查和后端单元测试。
++11. 使用浏览器实际运行，并通过截图检查UI。
++12. 发现界面问题和程序错误后主动修复。
++13. 所有按钮必须具有真实功能。
++14. 禁止使用静态图片代替动态仿真。
++15. 禁止使用随机数据代替真实计算结果。
++16. 不允许以简化Demo作为最终交付。
++17. 不允许为了赶进度删除重要功能。
++18. 如果上下文即将耗尽，先保存完整开发进度、未完成任务和下一步操作说明，方便继续开发。
++19. 提供Windows一键安装和一键启动脚本。
++20. 提供完整的中文README以及使用说明。
++
++你拥有项目目录内常规开发工作的自主决策权。遇到普通技术问题请自行分析、解决并继续开发，不需要每完成一步就停下来询问我。
++
++请以开发一款真正可以长期使用的专业软件为目标。
+diff --git a/frontend/e2e/check.mjs b/frontend/e2e/check.mjs
+index d3a156d..2968758 100644
+--- a/frontend/e2e/check.mjs
++++ b/frontend/e2e/check.mjs
+@@ -1,7 +1,9 @@
+ // 端到端功能检查：node e2e/check.mjs  （需先启动后端；会写入后端的数据目录，请用独立的 CONTROLLAB_DATA）
+ import { chromium } from 'playwright-core'
+ import fs from 'node:fs'
+-const URL_ = process.env.URL_ || 'http://127.0.0.1:8765/'
++import os from 'node:os'
++import { join } from 'node:path'
++const URL_ = process.env.URL_ || 'http://127.0.0.1:18650/'
+ const b = await chromium.launch({ channel: process.env.CHROME ? undefined : 'chrome', executablePath: process.env.CHROME, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--no-sandbox'] })
+ let bad = 0
+ const log = (ok, name, x = '') => { if (!ok) bad++; console.log(ok ? '通过' : '失败', name, x) }
+@@ -103,7 +105,7 @@ log(Math.abs((await kIn.inputValue()) - 0.987) < 0.1, '点击轨迹反求 K', aw
+ await p.keyboard.press('Control+s'); await p.waitForTimeout(300)
+ await p.getByLabel('项目名称').fill('端到端测试项目'); await p.keyboard.press('Enter'); await p.waitForTimeout(700)
+ log(await p.locator('header').getByText('端到端测试项目').count() === 1, '保存项目')
+-const dl = async (f) => { const [d] = await Promise.all([p.waitForEvent('download', { timeout: 30000 }), f()]); const path = '/tmp/dl-' + d.suggestedFilename(); await d.saveAs(path); return [path, fs.statSync(path).size] }
++const dl = async (f) => { const [d] = await Promise.all([p.waitForEvent('download', { timeout: 30000 }), f()]); const path = join(os.tmpdir(), 'dl-' + d.suggestedFilename()); await d.saveAs(path); return [path, fs.statSync(path).size] }
+ for (const f of ['PNG', 'SVG', 'PDF', 'CSV 数据']) {
+   await p.keyboard.press('Control+e')
+   await p.getByRole('radio', { name: f }).click()
+@@ -117,7 +119,7 @@ await p.getByLabel('姓名').fill('测试')
+ await p.evaluate(() => { window.print = () => (window.__printed = document.getElementById('print-root').innerHTML.length) })
+ await p.getByRole('button', { name: /打印/ }).click(); await p.waitForTimeout(4000)
+ log((await p.evaluate(() => window.__printed)) > 20000, '打印版报告有内容')
+-await p.emulateMedia({ media: 'print' }); await p.pdf({ path: '/tmp/dl-report.pdf', preferCSSPageSize: true }); await p.emulateMedia({ media: 'screen' })
++await p.emulateMedia({ media: 'print' }); await p.pdf({ path: join(os.tmpdir(), 'dl-report.pdf'), preferCSSPageSize: true }); await p.emulateMedia({ media: 'screen' })
+ await p.keyboard.press('Escape')
+ await p.getByLabel('更多').click()
+ const [json] = await dl(() => p.getByRole('menuitem', { name: '导出项目文件' }).click())
+diff --git a/frontend/e2e/shots.mjs b/frontend/e2e/shots.mjs
+index 4987812..05b540a 100644
+--- a/frontend/e2e/shots.mjs
++++ b/frontend/e2e/shots.mjs
+@@ -13,7 +13,7 @@ await Promise.all([0, 1, 2].map(async (k) => {
+     p.on('response', (r) => r.status() >= 400 && console.log(m, r.status(), r.url()))
+     await p.addInitScript(([m, theme, mode, scale]) => localStorage.setItem('controllab-ui', JSON.stringify({ state: { module: m, theme, mode, nav: true, rightW: 320, bottomH: 250, bottomOpen: false, rightOpen: true, scale }, version: 0 })), [m, theme, mode, scale])
+     if (process.env.LAB) await p.route('**/api/autosave', (r) => r.fulfill({ json: { data: { p: { lab: { kind: process.env.LAB } } } } }))
+-    await p.goto('http://127.0.0.1:8765/')
++    await p.goto(process.env.URL_ || 'http://127.0.0.1:18650/')
+     await p.waitForTimeout(m === 'lab' ? 6000 : 3500)
+     await p.screenshot({ path: `${out}/${m}-${w}-${theme}-${mode}${process.env.LAB || ''}.png` })
+     await c.close()
+diff --git a/frontend/vite.config.ts b/frontend/vite.config.ts
+index f639529..9aab546 100644
+--- a/frontend/vite.config.ts
++++ b/frontend/vite.config.ts
+@@ -5,6 +5,6 @@ import { defineConfig } from 'vite'
+ // 开发时把 /api 转发到本机后端；生产环境由后端直接托管 dist
+ export default defineConfig({
+   plugins: [react(), tailwindcss()],
+-  server: { port: 5173, proxy: { '/api': 'http://127.0.0.1:8765' } },
++  server: { port: 5173, proxy: { '/api': 'http://127.0.0.1:18650' } },
+   build: { chunkSizeWarningLimit: 2500, target: 'es2022' },
+ })
+diff --git a/scripts/build_portable.py b/scripts/build_portable.py
+index 96a398d..99c46f2 100644
+--- a/scripts/build_portable.py
++++ b/scripts/build_portable.py
+@@ -7,10 +7,14 @@ import io
+ import shutil
+ import subprocess
+ import sys
++from importlib.util import find_spec
+ import urllib.request
+ import zipfile
+ from pathlib import Path
+ 
++for _s in (sys.stdout, sys.stderr):
++    _s.reconfigure(encoding="utf-8", errors="replace")
++
+ PY = "3.13.17"
+ ROOT = Path(__file__).resolve().parents[1]
+ out = Path(sys.argv[1]).resolve()
+@@ -22,7 +26,7 @@ dst.mkdir(parents=True)
+ print("下载 Python", PY)
+ z = zipfile.ZipFile(io.BytesIO(urllib.request.urlopen(f"https://api.nuget.org/v3-flatcontainer/python/{PY}/python.{PY}.nupkg").read()))
+ rt = dst / "runtime"
+-SKIP = ("Lib/test/", "Lib/idlelib/", "Lib/ensurepip/", "Lib/turtledemo/", "Lib/tkinter/", "Lib/lib2to3/", "include/", "libs/", "Lib/site-packages/")
++SKIP = ("Lib/test/", "Lib/idlelib/", "Lib/turtledemo/", "Lib/tkinter/", "Lib/lib2to3/", "include/", "libs/", "Lib/site-packages/")
+ for n in z.namelist():
+     if n.startswith("tools/") and not n.endswith("/") and not n[6:].startswith(SKIP):
+         p = rt / n[6:]
+@@ -30,7 +34,8 @@ for n in z.namelist():
+         p.write_bytes(z.read(n))
+ print("安装依赖")
+ sp = rt / "Lib" / "site-packages"
+-subprocess.run(["uv", "pip", "install", "-q", "--python-platform", "x86_64-pc-windows-msvc", "--python-version", "3.13", "--only-binary", ":all:",
++UV = [sys.executable, "-m", "uv"] if find_spec("uv") else ["uv"]
++subprocess.run([*UV, "pip", "install", "-q", "--python-platform", "x86_64-pc-windows-msvc", "--python-version", "3.13", "--only-binary", ":all:",
+                 "--target", str(sp), "-r", str(ROOT / "backend/requirements.txt")], check=True)
+ for pat in ("numpy/**/tests", "scipy/**/tests", "sympy/**/tests", "**/__pycache__"):
+     for p in sorted(sp.glob(pat), reverse=True):
+@@ -39,8 +44,8 @@ for pat in ("numpy/**/tests", "scipy/**/tests", "sympy/**/tests", "**/__pycache_
+ ign = shutil.ignore_patterns("__pycache__", ".venv", ".pytest_cache", "tests", "requirements-dev.txt")
+ shutil.copytree(ROOT / "backend", dst / "backend", ignore=ign)
+ shutil.copytree(ROOT / "frontend/dist", dst / "frontend/dist")
+-shutil.copytree(ROOT / "docs", dst / "docs")
+-shutil.copytree(ROOT / "scripts", dst / "scripts", ignore=shutil.ignore_patterns("build*", "make*", "__pycache__"))
++shutil.copytree(ROOT / "docs", dst / "docs", ignore=shutil.ignore_patterns("交接说明.md", "原始需求.md"))
++shutil.copytree(ROOT / "scripts", dst / "scripts", ignore=shutil.ignore_patterns("build*", "make*", "dev*", "__pycache__"))
+ for f in ("start.bat", "install.bat", "README.md"):
+     shutil.copy2(ROOT / f, dst / f)
+ print("压缩")
+diff --git a/scripts/dev_setup.bat b/scripts/dev_setup.bat
+new file mode 100644
+index 0000000..4e25337
+--- /dev/null
++++ b/scripts/dev_setup.bat
+@@ -0,0 +1,20 @@
++@echo off
++setlocal
++cd /d "%~dp0\.."
++chcp 65001 >nul
++set "PYTHONUTF8=1"
++set "PY=runtime\python.exe"
++if not exist "%PY%" set "PY=py -3"
++if not exist "backend\.venv\Scripts\python.exe" %PY% -m venv "backend\.venv"
++if errorlevel 1 goto end
++"backend\.venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r "backend\requirements.txt" -r "backend\requirements-dev.txt" uv
++if errorlevel 1 goto end
++where node >nul 2>nul
++if errorlevel 1 (
++  echo Node.js 22+ not found. Frontend changes need it: https://nodejs.org/
++  goto end
++)
++cd frontend
++call npm ci
++:end
++if not "%~1"=="/q" pause

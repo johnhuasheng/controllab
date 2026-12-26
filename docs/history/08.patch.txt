@@ -1,0 +1,329 @@
+commit 7c36d8edebf32e11a733b11b2873a910da164f0d
+Date: 2026-12-23T02:40:29+00:00
+
+fix: 1.0.3 同一数据目录只运行一个实例，更换默认端口
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GhTnpBpiqFecARdZTaDhE8
+
+---
+ ARCHITECTURE.md                |   2 +-
+ PROGRESS.md                    |  12 +++--
+ README.md                      |   5 +-
+ backend/app/__init__.py        |   2 +-
+ backend/launcher.py            |  68 ++++++++++++++++++++------
+ backend/tests/test_launcher.py | 105 +++++++++++++++++++++++++++++++++++++++++
+ frontend/package.json          |   2 +-
+ 7 files changed, 173 insertions(+), 23 deletions(-)
+
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 10cbf3d..0b22e8f 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -22,7 +22,7 @@ FastAPI 同时托管 `frontend/dist`，因此运行时只有一个进程、一
+ | `examples.py` | 36 道例题，解答由 `teach` 现场求解 |
+ | `report.py` | Word 报告，LaTeX 转为 Word 原生公式 |
+ | `db.py` | SQLite：项目、自动保存、历史快照、收藏 |
+-| `launcher.py`（上一级） | 端口选择、单实例判断、打开浏览器、日志 |
++| `launcher.py`（上一级） | 端口选择、单实例（数据目录文件锁）、打开浏览器、日志 |
+ 
+ 约定：API 中无穷大写作 `"inf"`，NaN 写作 `null`。可预期的输入错误返回 422 和中文说明。中间件只接受本机 Host 与 Origin。
+ 
+diff --git a/PROGRESS.md b/PROGRESS.md
+index a2e73c1..b023052 100644
+--- a/PROGRESS.md
++++ b/PROGRESS.md
+@@ -1,6 +1,6 @@
+ # 开发进度
+ 
+-版本 1.0.2，2026-12-23
++版本 1.0.3，2026-12-23
+ 
+ ## 已完成
+ 
+@@ -16,7 +16,7 @@
+ 
+ | 项目 | 结果 |
+ | --- | --- |
+-| 后端单元测试 | 198 项通过（含与解析解、python-control、SciPy 的对照） |
++| 后端单元测试 | 202 项通过（含与解析解、python-control、SciPy 的对照） |
+ | 物理引擎测试 | 13 项通过 |
+ | 类型检查与构建 | 通过 |
+ | 浏览器端到端 | 全部通过：11 个页面点击遍历、9 个教学模式、28 项主流程 |
+@@ -44,10 +44,14 @@ Windows 11 家庭版、RTX 4070 Laptop、Edge、Word 16，2026-12-22。
+ - 教学模式在系统不稳定、自定义输入时补上所用公式与易错点。
+ - PID 闭环发散时不再显示无意义的稳态误差与 ITAE。
+ 
++## 1.0.3
++
++真实 Windows 补测发现：默认端口被其他软件占用时，再次启动会重复运行一份，并共用同一数据库。现改为对数据目录加系统文件锁，同一份数据只运行一个实例；默认端口改为 18650。
++
+ ## 尚未验证
+ 
+-- 1.0.1 和 1.0.2 只在 Linux 与 Wine 中测试，没有再到真实 Windows 上运行。
+-- 1.0.0 实测中有一次服务中途退出，原因未查明，可能是启动窗口被关闭；1.0.1 起日志会记录原因。
++- 1.0.1 至 1.0.3 只在 Linux 与 Wine 中测试，没有再到真实 Windows 上运行。
++- 1.0.0 实测中有两次服务中途退出，原因未查明，可能是启动窗口被关闭；1.0.1 起日志会记录原因。
+ - 双击时的 SmartScreen 提示、Microsoft Word 窗口内的直接查看。
+ 
+ ## 已知限制
+diff --git a/README.md b/README.md
+index 1f0d474..7c82a3b 100644
+--- a/README.md
++++ b/README.md
+@@ -48,8 +48,9 @@
+ ## 五、常见问题
+ 
+ - **双击后窗口一闪而过**：在文件夹地址栏输入 `cmd` 回车，再输入 `start.bat`，可以看到错误信息。运行日志在 `data\logs`。
+-- **端口被占用**：软件会自动改用 8766 等后续端口，以浏览器打开的地址为准。
+-- **浏览器没有自动打开**：手动打开启动窗口中显示的地址，一般为 http://127.0.0.1:8765/ 。
++- **端口被占用**：软件会自动改用 18651 等后续端口，以浏览器打开的地址为准。
++- **重复双击**：同一文件夹的 ControlLab 只会运行一份，再次启动会打开已在运行的那份。
++- **浏览器没有自动打开**：手动打开启动窗口中显示的地址，一般为 http://127.0.0.1:18650/ 。
+ - **三维画面空白**：在浏览器设置中打开硬件加速，或更新显卡驱动。
+ - **其他设备访问**：出于安全考虑，软件只接受本机访问。
+ 
+diff --git a/backend/app/__init__.py b/backend/app/__init__.py
+index 7863915..976498a 100644
+--- a/backend/app/__init__.py
++++ b/backend/app/__init__.py
+@@ -1 +1 @@
+-__version__ = "1.0.2"
++__version__ = "1.0.3"
+diff --git a/backend/launcher.py b/backend/launcher.py
+index 9984369..88ffb0a 100644
+--- a/backend/launcher.py
++++ b/backend/launcher.py
+@@ -1,6 +1,6 @@
+ """ControlLab 启动器：选择端口、启动本机服务、打开浏览器。
+ 
+-由 start.bat 调用，也可以直接运行：python backend/launcher.py [--no-browser] [--port 8765]
++由 start.bat 调用，也可以直接运行：python backend/launcher.py [--no-browser] [--port 18650]
+ """
+ from __future__ import annotations
+ 
+@@ -22,6 +22,9 @@ sys.path.insert(0, str(ROOT / "backend"))
+ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 访问本机时忽略系统代理
+ 
+ 
++PORT = 18650  # 避开 8000、8080、8765 等其他本机软件常用的端口
++
++
+ def data_dir() -> Path:
+     """优先使用软件目录下的 data；目录不可写时（如放在 Program Files）改用用户目录。"""
+     if os.environ.get("CONTROLLAB_DATA"):
+@@ -72,33 +75,68 @@ def free(port: int) -> bool:
+             return False
+ 
+ 
++def acquire(d: Path):
++    """独占数据目录：同一份数据只允许一个实例，与端口无关。成功返回需一直持有的文件对象，已被占用返回 None。
++
++    用操作系统文件锁，进程以任何方式结束都会自动释放，不会留下失效的锁。
++    """
++    f = open(d / "running.lock", "a+b")
++    try:
++        if sys.platform == "win32":
++            import msvcrt
++            f.seek(0)
++            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
++        else:
++            import fcntl
++            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        return f
++    except OSError:
++        f.close()
++        return None
++
++
++def open_existing(info: Path, browser: bool) -> int:
++    """打开已在运行（或正在启动）的实例。"""
++    for _ in range(60):
++        try:
++            port = int(json.loads(info.read_text("utf-8"))["port"])
++        except (OSError, ValueError, KeyError):
++            port = 0
++        if port and running(port):
++            print("ControlLab 已经在运行，正在打开浏览器。")
++            if browser:
++                webbrowser.open(f"http://127.0.0.1:{port}/")
++            return 0
++        time.sleep(0.5)
++    print("另一个 ControlLab 正在使用同一数据目录，但没有响应。请先关闭它的窗口，再重新启动。")
++    return 1
++
++
+ def main() -> int:
+     for s in (sys.stdout, sys.stderr):
+         if hasattr(s, "reconfigure"):
+             s.reconfigure(encoding="utf-8", errors="replace")
+     ap = argparse.ArgumentParser()
+-    ap.add_argument("--port", type=int, default=8765)
++    ap.add_argument("--port", type=int, default=PORT)
+     ap.add_argument("--no-browser", action="store_true")
+     a = ap.parse_args()
+     from app import __version__
+ 
+-    old = running(a.port)
+-    if old and old != __version__:
+-        print(f"另一个版本的 ControlLab（{old}）正在运行，本次改用其他端口。关闭它的窗口即可退出旧版本。")
+-    elif old:
+-        print("ControlLab 已经在运行，正在打开浏览器。")
+-        if not a.no_browser:
+-            webbrowser.open(f"http://127.0.0.1:{a.port}/")
+-        return 0
+-    port = next((p for p in range(a.port, a.port + 30) if free(p)), None)
+-    if port is None:
+-        print(f"端口 {a.port} 至 {a.port + 29} 都被占用，无法启动。")
+-        return 1
+     if not (ROOT / "frontend" / "dist" / "index.html").is_file():
+         print("缺少界面文件 frontend/dist。若使用的是源代码，请先运行 scripts\\build.bat。")
+         return 1
+     d = data_dir()
+     (d / "logs").mkdir(parents=True, exist_ok=True)
++    info = d / "running.json"
++    lock = acquire(d)
++    if lock is None:
++        return open_existing(info, not a.no_browser)
++    info.unlink(missing_ok=True)
++    port = next((p for p in range(a.port, a.port + 30) if free(p)), None)
++    if port is None:
++        print(f"端口 {a.port} 至 {a.port + 29} 都被占用，无法启动。")
++        return 1
++    info.write_text(json.dumps({"port": port}), "utf-8")
+     os.environ["CONTROLLAB_DATA"] = str(d)
+     h = RotatingFileHandler(d / "logs" / "controllab.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+     h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+@@ -131,6 +169,8 @@ def main() -> int:
+         raise
+     finally:
+         log.info("服务已停止")
++        info.unlink(missing_ok=True)
++        lock.close()
+     return 0
+ 
+ 
+diff --git a/backend/tests/test_launcher.py b/backend/tests/test_launcher.py
+new file mode 100644
+index 0000000..a6b2877
+--- /dev/null
++++ b/backend/tests/test_launcher.py
+@@ -0,0 +1,105 @@
++"""启动器：同一数据目录只运行一份，且不受端口占用影响。"""
++import json
++import os
++import re
++import signal
++import socket
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[2]
++pytestmark = pytest.mark.skipif(not (ROOT / "frontend/dist/index.html").is_file(), reason="需要先构建前端")
++
++
++def start(data, port):
++    return subprocess.Popen([sys.executable, str(ROOT / "backend/launcher.py"), "--no-browser", "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                            text=True, encoding="utf-8", env={**os.environ, "CONTROLLAB_DATA": str(data), "PYTHONUNBUFFERED": "1"})
++
++
++def wait_port(data, p, t=40):
++    end = time.time() + t
++    sys.path.insert(0, str(ROOT / "backend"))
++    from launcher import running
++    while time.time() < end and p.poll() is None:
++        try:
++            port = json.loads((data / "running.json").read_text())["port"]
++            if running(port):
++                return port
++        except (OSError, ValueError):
++            pass
++        time.sleep(0.1)
++    raise AssertionError("没有启动成功")
++
++
++def stop(p):
++    if p.poll() is None:
++        p.send_signal(signal.SIGINT)
++        p.wait(15)
++
++
++@pytest.fixture
++def busy():
++    """别的软件占用默认端口。"""
++    s = socket.socket()
++    s.bind(("127.0.0.1", 0))
++    s.listen()
++    yield s.getsockname()[1]
++    s.close()
++
++
++def test_second_start_reuses_when_default_port_taken(tmp_path, busy):
++    a = start(tmp_path, busy)
++    try:
++        port = wait_port(tmp_path, a)
++        assert port != busy
++        b = start(tmp_path, busy)
++        out = b.communicate(timeout=30)[0]
++        assert b.returncode == 0 and "已经在运行" in out
++        assert a.poll() is None
++    finally:
++        stop(a)
++    assert not (tmp_path / "running.json").exists()
++    assert re.search("启动 .*服务已停止", (tmp_path / "logs/controllab.log").read_text("utf-8"), re.S)
++
++
++def test_simultaneous_start_runs_once(tmp_path, busy):
++    ps = [start(tmp_path, busy) for _ in range(3)]
++    try:
++        end = time.time() + 40
++        while sum(p.poll() is None for p in ps) > 1 and time.time() < end:
++            time.sleep(0.1)
++        assert sum(p.poll() is None for p in ps) == 1
++        assert all(p.returncode in (None, 0) for p in ps)
++    finally:
++        for p in ps:
++            stop(p)
++
++
++def test_restart_after_kill(tmp_path, busy):
++    a = start(tmp_path, busy)
++    wait_port(tmp_path, a)
++    a.kill()
++    a.wait(10)
++    b = start(tmp_path, busy)
++    try:
++        assert wait_port(tmp_path, b)
++    finally:
++        stop(b)
++
++
++def test_separate_folders_run_side_by_side(tmp_path, busy):
++    d1, d2 = tmp_path / "a", tmp_path / "b"
++    a = start(d1, busy)
++    try:
++        p1 = wait_port(d1, a)
++        b = start(d2, busy)
++        try:
++            assert wait_port(d2, b) != p1
++        finally:
++            stop(b)
++    finally:
++        stop(a)
+diff --git a/frontend/package.json b/frontend/package.json
+index 6a6a65c..6f77a62 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "controllab-frontend",
+   "private": true,
+-  "version": "1.0.2",
++  "version": "1.0.3",
+   "type": "module",
+   "scripts": {
+     "dev": "vite",

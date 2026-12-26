@@ -1,0 +1,280 @@
+commit 89f7f6b807af5ad2ce51cb320f84df59c0e603ae
+Date: 2026-12-22T14:03:32+00:00
+
+fix: 1.0.1 根据真实 Windows 实测修复分享按钮、方向箭头、报告指标与运行日志
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GhTnpBpiqFecARdZTaDhE8
+
+---
+ PROGRESS.md                      | 24 ++++++++++++++--------
+ backend/app/__init__.py          |  2 +-
+ backend/app/teach/rlocus.py      |  2 +-
+ backend/launcher.py              | 44 +++++++++++++++++++++++++++++++++++-----
+ frontend/e2e/check.mjs           |  7 ++++++-
+ frontend/package.json            |  2 +-
+ frontend/src/components/Plot.tsx |  2 +-
+ frontend/src/modules/nyquist.tsx |  2 +-
+ frontend/src/modules/rlocus.tsx  |  2 +-
+ frontend/src/shell/dialogs.tsx   | 13 +++++++++---
+ 10 files changed, 77 insertions(+), 23 deletions(-)
+
+diff --git a/PROGRESS.md b/PROGRESS.md
+index 68428fd..0495bc1 100644
+--- a/PROGRESS.md
++++ b/PROGRESS.md
+@@ -1,6 +1,6 @@
+ # 开发进度
+ 
+-版本 1.0.0，2026-12-22
++版本 1.0.1，2026-12-22
+ 
+ ## 已完成
+ 
+@@ -19,18 +19,27 @@
+ | 后端单元测试 | 189 项通过（含与解析解、python-control、SciPy 的对照） |
+ | 物理引擎测试 | 13 项通过 |
+ | 类型检查与构建 | 通过 |
+-| 浏览器端到端 | 全部通过：11 个页面点击遍历、9 个教学模式、24 项主流程 |
++| 浏览器端到端 | 全部通过：11 个页面点击遍历、9 个教学模式、26 项主流程 |
+ | 截图检查 | 1080P、2K、4K、手机宽度，浅色与深色 |
+ | Windows 脚本 | 在 Wine 9 中用 Windows 版 Python 3.13 运行，路径含中文和空格，主流程通过 |
+ 
+ 验证基准：K/[s(s+30)] 在 K=400 时超调 2.84%；K=100 为过阻尼，±2% 调节时间 1.065 s；K/[(s+1)(s+2)(s+3)] 临界增益 60。
+ 
++## 真实 Windows 实测（1.0.0）
++
++Windows 11 家庭版、RTX 4070 Laptop、Edge、Word 16，2026-12-22。
++
++- 安装自检、桌面快捷方式、启动（约 3.5 秒）、自动打开浏览器、端口占用时自动换端口：通过。
++- 11 个页面正常，临界增益 30 正确；五个 3D 场景约 160 帧/秒。
++- Word 报告：4 页，41 个原生公式，图像与中文正常。
++
++1.0.1 据此修复：去掉图表工具栏的联网分享按钮；根轨迹与奈奎斯特图的方向箭头在部分系统下不显示；根轨迹报告补全性能指标、去掉重复的范围说明；日志记录启动与退出原因；检测到不同版本正在运行时改用其他端口。
++
+ ## 尚未验证
+ 
+-- 没有在真实的 Windows 10/11 上运行。Wine 中为补齐其缺少的函数，替换了微软的 ucrtbase.dll，真实系统自带该文件。
+-- 桌面快捷方式、自动打开浏览器、SmartScreen 提示需在真实 Windows 上确认。
+-- 三维画面只用软件渲染测试过，未测独立显卡下的帧率。
+-- Word 报告用 LibreOffice 检查过，未用 Microsoft Word 打开。
++- 1.0.1 只在 Linux 与 Wine 中测试，没有再到真实 Windows 上运行。
++- 1.0.0 实测中有一次服务中途退出，原因未查明，可能是启动窗口被关闭；1.0.1 起日志会记录原因。
++- 双击时的 SmartScreen 提示、Microsoft Word 窗口内的直接查看。
+ 
+ ## 已知限制
+ 
+@@ -39,5 +48,4 @@
+ 
+ ## 后续可做
+ 
+-1. 在真实 Windows 上走一遍 README 的步骤。
+-2. 时滞环节（Padé 近似）、离散系统、状态空间输入。
++1. 时滞环节（Padé 近似）、离散系统、状态空间输入。
+diff --git a/backend/app/__init__.py b/backend/app/__init__.py
+index 5becc17..5c4105c 100644
+--- a/backend/app/__init__.py
++++ b/backend/app/__init__.py
+@@ -1 +1 @@
+-__version__ = "1.0.0"
++__version__ = "1.0.1"
+diff --git a/backend/app/teach/rlocus.py b/backend/app/teach/rlocus.py
+index 9eee89a..8fc83e6 100644
+--- a/backend/app/teach/rlocus.py
++++ b/backend/app/teach/rlocus.py
+@@ -138,7 +138,7 @@ def solve(sys: System, body: dict) -> dict:
+     rt = range_tex(rg, k)
+     s.step("稳定范围", rt, "result")
+     s.fig("rlocus", "根轨迹图")
+-    s.ans(f"使闭环系统稳定的范围：${rt}$（在 ${k}>0$ 内）")
++    s.ans(f"使闭环系统稳定的范围：${rt}$")
+     for c in r["crossings"]:
+         if c["w"]:
+             s.ans(rf"临界增益 ${k}={N(c['K'])}$，等幅振荡频率 $\omega={N(c['w'])}$ rad/s")
+diff --git a/backend/launcher.py b/backend/launcher.py
+index 330ceaf..9984369 100644
+--- a/backend/launcher.py
++++ b/backend/launcher.py
+@@ -37,12 +37,30 @@ def data_dir() -> Path:
+         return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ControlLab" / "data"
+ 
+ 
+-def running(port: int) -> bool:
++def running(port: int) -> str | None:
++    """端口上正在运行的 ControlLab 版本号；没有则为 None。"""
+     try:
+         with OPENER.open(f"http://127.0.0.1:{port}/api/health", timeout=1) as r:
+-            return json.load(r).get("app") == "ControlLab"
++            d = json.load(r)
++            return d["version"] if d.get("app") == "ControlLab" else None
+     except Exception:
+-        return False
++        return None
++
++
++def log_console_close(log: logging.Logger) -> None:
++    """Windows 上关闭窗口、注销、关机会直接结束进程，在系统回调里先记下原因。"""
++    if sys.platform != "win32":
++        return
++    import ctypes
++    names = {0: "按下 Ctrl+C", 1: "按下 Ctrl+Break", 2: "启动窗口被关闭", 5: "用户注销", 6: "系统关机"}
++
++    @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
++    def handler(ev):
++        log.info("退出原因：%s", names.get(ev, ev))
++        return 0  # 继续交给默认处理
++
++    log_console_close.keep = handler  # 防止回调被回收
++    ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, 1)
+ 
+ 
+ def free(port: int) -> bool:
+@@ -62,7 +80,12 @@ def main() -> int:
+     ap.add_argument("--port", type=int, default=8765)
+     ap.add_argument("--no-browser", action="store_true")
+     a = ap.parse_args()
+-    if running(a.port):
++    from app import __version__
++
++    old = running(a.port)
++    if old and old != __version__:
++        print(f"另一个版本的 ControlLab（{old}）正在运行，本次改用其他端口。关闭它的窗口即可退出旧版本。")
++    elif old:
+         print("ControlLab 已经在运行，正在打开浏览器。")
+         if not a.no_browser:
+             webbrowser.open(f"http://127.0.0.1:{a.port}/")
+@@ -83,6 +106,10 @@ def main() -> int:
+     print("ControlLab 控制系统交互式仿真实验室")
+     print("正在启动计算服务，首次启动可能需要十几秒……", flush=True)
+     url = f"http://127.0.0.1:{port}/"
++    log = logging.getLogger("controllab")
++    log.setLevel(logging.INFO)
++    log.info("启动 %s，端口 %s，Python %s，%s", __version__, port, sys.version.split()[0], sys.platform)
++    log_console_close(log)
+ 
+     def ready():
+         for _ in range(240):
+@@ -96,7 +123,14 @@ def main() -> int:
+     threading.Thread(target=ready, daemon=True).start()
+     import uvicorn
+ 
+-    uvicorn.run("app.main:app", host="127.0.0.1", port=port, log_config=None, access_log=False)
++    try:
++        uvicorn.run("app.main:app", host="127.0.0.1", port=port, log_config=None, access_log=False)
++    except BaseException as e:
++        if not isinstance(e, KeyboardInterrupt):
++            log.exception("服务异常结束")
++        raise
++    finally:
++        log.info("服务已停止")
+     return 0
+ 
+ 
+diff --git a/frontend/e2e/check.mjs b/frontend/e2e/check.mjs
+index dd621b7..79cf738 100644
+--- a/frontend/e2e/check.mjs
++++ b/frontend/e2e/check.mjs
+@@ -67,6 +67,11 @@ await (async () => {
+ // 3. 主流程：输入、滑块、撤销、保存、打开、导入导出、报告、恢复
+ const p = await open('tf')
+ await p.getByLabel('新建项目').click()
++const arrows = () => p.locator('[role=img] .annotation-arrow-g path[marker-end], [role=img] .annotation-arrow-g path:not([d^="M0"])').count()
++await p.keyboard.press('Alt+3'); await p.waitForTimeout(2500)
++log(await arrows() >= 2, '默认系统根轨迹有增益方向箭头', await arrows())
++log((await p.evaluate(() => [...document.querySelectorAll('.modebar-btn')].map((e) => e.dataset.title).filter((t) => /[A-Za-z]/.test(t)).join('|'))) === '', '图表工具栏没有英文或联网按钮')
++await p.keyboard.press('Alt+1'); await p.waitForTimeout(600)
+ const expr = p.getByLabel('开环传递函数 G(s)')
+ await expr.fill('K/[s(s+1)(s+5)]')
+ await p.waitForTimeout(1500)
+@@ -84,7 +89,7 @@ await p.waitForTimeout(1000)
+ const kIn = p.locator('aside').getByLabel('K', { exact: true }).first()
+ await kIn.fill('29')
+ await kIn.press('Enter')
+-await p.locator('aside').getByText(/30/).first().waitFor({ timeout: 8000 }).catch(() => {}) // 刚启动时首次计算较慢
++await p.locator('aside').getByText('0～30').first().waitFor({ timeout: 8000 }).catch(() => {}); await p.waitForTimeout(1000) // 刚启动时首次计算较慢；间隔过短的两次修改会合并撤销
+ log((await p.locator('aside').textContent()).includes('0 < K < 30') || /30/.test(await p.locator('aside').textContent()), '根轨迹给出临界增益 30')
+ await kIn.fill('31'); await kIn.press('Enter'); await p.waitForTimeout(900)
+ log((await p.locator('aside').textContent()).includes('不稳定'), 'K=31 判为不稳定')
+diff --git a/frontend/package.json b/frontend/package.json
+index 0d199e7..78c8dbf 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "controllab-frontend",
+   "private": true,
+-  "version": "1.0.0",
++  "version": "1.0.1",
+   "type": "module",
+   "scripts": {
+     "dev": "vite",
+diff --git a/frontend/src/components/Plot.tsx b/frontend/src/components/Plot.tsx
+index 2644830..7613810 100644
+--- a/frontend/src/components/Plot.tsx
++++ b/frontend/src/components/Plot.tsx
+@@ -78,7 +78,7 @@ export const Plot = memo(({ id, title, data, layout, className, rev = 0, onPoint
+   useEffect(() => {
+     const el = ref.current as any
+     if (!el) return
+-    pending.current = Plotly.react(el, data, full, { responsive: false, displaylogo: false, scrollZoom: true, displayModeBar: matchMedia('(hover: none)').matches ? false : 'hover', locale: 'zh-CN', doubleClick: 'reset', modeBarButtonsToRemove: ['toImage', 'select2d', 'lasso2d', 'autoScale2d', 'toggleSpikelines', 'hoverClosestCartesian', 'hoverCompareCartesian'] })
++    pending.current = Plotly.react(el, data, full, { responsive: false, displaylogo: false, showSendToCloud: false, showEditInChartStudio: false, scrollZoom: true, displayModeBar: matchMedia('(hover: none)').matches ? false : 'hover', locale: 'zh-CN', doubleClick: 'reset', modeBarButtonsToRemove: ['toImage', 'select2d', 'lasso2d', 'autoScale2d', 'toggleSpikelines', 'hoverClosestCartesian', 'hoverCompareCartesian'] })
+   }, [data, full])
+ 
+   useEffect(() => {
+diff --git a/frontend/src/modules/nyquist.tsx b/frontend/src/modules/nyquist.tsx
+index 5ffa0ff..aaaa3f9 100644
+--- a/frontend/src/modules/nyquist.tsx
++++ b/frontend/src/modules/nyquist.tsx
+@@ -72,7 +72,7 @@ export function NyquistChart({ p, id, view = 'crit', full = true, w }: { p: Proj
+     for (const q of [0.35, 0.75]) {
+       const i = cum.findIndex((v) => v >= q * cum.at(-1)!)
+       let j = i
+-      while (j > 0 && cum[i] - cum[j] < 0.015 * S) j--
++      while (j > 0 && cum[i] - cum[j] < 0.05 * S) j-- // 尾段只有几个像素时 Plotly 不绘制箭头
+       if (i > 0 && j < i && X[j] !== null && X[i] !== null) {
+         lay.annotations.push({ x: X[i], y: Y[i], ax: X[j], ay: Y[j], xref: 'x', yref: 'y', axref: 'x', ayref: 'y', text: '', showarrow: true, arrowhead: 2, arrowsize: 1.4, arrowwidth: 2, arrowcolor: c.s[0] })
+         if (full) lay.annotations.push({ x: X[j], y: -Y[j]!, ax: X[i], ay: -Y[i]!, xref: 'x', yref: 'y', axref: 'x', ayref: 'y', text: '', showarrow: true, arrowhead: 2, arrowsize: 1.4, arrowwidth: 1.6, arrowcolor: c.s[0] })
+diff --git a/frontend/src/modules/rlocus.tsx b/frontend/src/modules/rlocus.tsx
+index 9a155ae..119eb27 100644
+--- a/frontend/src/modules/rlocus.tsx
++++ b/frontend/src/modules/rlocus.tsx
+@@ -93,7 +93,7 @@ function buildLocus(d: any, at: any, c: Palette, L: Layers, step: number, grow:
+         if (tot > 0.08 * V) {
+           const k = len.findIndex((q) => q >= tot * 0.55)
+           let j = k - 1
+-          while (j > 0 && len[k] - len[j] < 0.01 * V) j--
++          while (j > 0 && len[k] - len[j] < 0.05 * V) j-- // 尾段只有几个像素时 Plotly 不绘制箭头
+           if (j >= 0) ann.push({ x: b.re[k], y: b.im[k], ax: b.re[j], ay: b.im[j], xref: 'x', yref: 'y', axref: 'x', ayref: 'y', showarrow: true, arrowhead: 2, arrowsize: 1.3, arrowwidth: 2, arrowcolor: c.s[i % 8], text: '' })
+         }
+       }
+diff --git a/frontend/src/shell/dialogs.tsx b/frontend/src/shell/dialogs.tsx
+index 79590f1..7ab530d 100644
+--- a/frontend/src/shell/dialogs.tsx
++++ b/frontend/src/shell/dialogs.tsx
+@@ -7,7 +7,7 @@ import { Rich } from '../components/Tex'
+ import { Button, Check, Dialog, Field, IconBtn, Notice, Num, Segmented } from '../components/ui'
+ import { api } from '../lib/api'
+ import { chartCsv, chartImage, download, exportChart, listCharts, safeName, withLight } from '../lib/export'
+-import { fmt } from '../lib/fmt'
++import { paramText, fmt } from '../lib/fmt'
+ import type { ModuleId, Project, Solution } from '../lib/types'
+ import { DEFAULT, sanitize, useProject } from '../store/project'
+ import { toast, useUi } from '../store/ui'
+@@ -161,8 +161,15 @@ async function metrics(m: ModuleId, p: Project): Promise<[string, string][]> {
+     return [['截止频率 ωc（校正前后）', two('wc', 'rad/s')], ['相位裕度 γ（校正前后）', two('pm', '°')], ['超调量（校正前后）', two('overshoot', '%')], ['调节时间（校正前后）', two('settling', 's')]]
+   }
+   if (m === 'rlocus') {
+-    const r = await api('/tf/analyze', { system })
+-    return [['闭环稳定性', r.stability.text]]
++    const { kOf } = await import('../modules/rlocus')
++    const d = await api('/rlocus', { system, param: p.rlocus.param })
++    const K = kOf(p, d)
++    const r = await api('/rlocus/at', { system, param: p.rlocus.param, K, band: p.time.band })
++    const a: [string, string][] = [['当前增益', `${paramText(d.param)}=${fmt(K)}`], ['闭环稳定性', r.stability.text]]
++    if (r.step) a.push(['稳态值', u(r.step.steady, '')])
++    const t = r.step?.metrics
++    if (t) a.push(['超调量 σ%', u(t.overshoot, '%')], ['峰值时间 tp', t.peak_time == null ? '无峰值' : u(t.peak_time, 's')], [`上升时间 tr（${t.rise_def ?? '10%→90%'}）`, u(t.rise_time, 's')], [`调节时间 ts（±${p.time.band * 100}%）`, u(t.settling, 's')])
++    return a
+   }
+   return []
+ }

@@ -1,0 +1,3341 @@
+commit bd8e9432ed2bdcd3924c53c43ce4fd7ab4c8f44f
+Date: 2026-12-22T07:58:32+00:00
+
+feat: 完整前端界面与三维实验室
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GhTnpBpiqFecARdZTaDhE8
+
+---
+ backend/app/db.py                 |  13 +
+ backend/app/main.py               |  15 +
+ frontend/index.html               |   1 +
+ frontend/src/App.tsx              | 253 ++++++++++++++++
+ frontend/src/lab/engine.test.ts   |  76 +++++
+ frontend/src/lab/engine.ts        | 296 ++++++++++++++++++
+ frontend/src/lab/fixtures.json    | 474 +++++++++++++++++++++++++++++
+ frontend/src/lab/scenes.ts        | 620 ++++++++++++++++++++++++++++++++++++++
+ frontend/src/main.tsx             |   5 +
+ frontend/src/modules/comp.tsx     | 166 ++++++++++
+ frontend/src/modules/examples.tsx | 131 ++++++++
+ frontend/src/modules/figures.tsx  |  25 ++
+ frontend/src/modules/help.tsx     |  99 ++++++
+ frontend/src/modules/lab.tsx      | 307 +++++++++++++++++++
+ frontend/src/modules/pid.tsx      | 217 +++++++++++++
+ frontend/src/modules/routh.tsx    |   3 +-
+ frontend/src/shell/actions.ts     |  74 +++++
+ frontend/src/shell/dialogs.tsx    | 286 ++++++++++++++++++
+ frontend/src/shell/keys.ts        |  16 +
+ frontend/src/store/project.ts     |  14 +
+ frontend/tsconfig.app.json        |   1 -
+ frontend/tsconfig.node.json       |   1 -
+ scripts/make_lab_fixtures.py      |  28 ++
+ 23 files changed, 3117 insertions(+), 4 deletions(-)
+
+diff --git a/backend/app/db.py b/backend/app/db.py
+index fe8c0c5..87074df 100644
+--- a/backend/app/db.py
++++ b/backend/app/db.py
+@@ -16,7 +16,10 @@ SCHEMA = """
+ CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, data TEXT NOT NULL, created REAL, updated REAL);
+ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, data TEXT NOT NULL, updated REAL);
+ CREATE TABLE IF NOT EXISTS systems(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, title TEXT, sig TEXT NOT NULL, data TEXT NOT NULL, updated REAL, UNIQUE(kind, sig));
++CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, data TEXT NOT NULL, updated REAL);
+ """
++SNAP_GAP = 180  # 自动保存时，历史版本之间的最小间隔（秒）
++SNAP_MAX = 60
+ 
+ 
+ def conn() -> sqlite3.Connection:
+@@ -54,3 +57,13 @@ def add_system(kind: str, title: str, data: dict) -> None:
+         (kind, title, sig, json.dumps(data, ensure_ascii=False), time.time()), write=True)
+     if kind == "history":
+         run("DELETE FROM systems WHERE kind='history' AND id NOT IN (SELECT id FROM systems WHERE kind='history' ORDER BY updated DESC LIMIT 60)", write=True)
++
++
++def snapshot(name: str, data: dict) -> None:
++    """自动保存的同时按时间间隔留存历史版本，供误操作后恢复。"""
++    js = json.dumps(data, ensure_ascii=False, sort_keys=True)
++    last = run("SELECT data, updated FROM snapshots ORDER BY id DESC LIMIT 1", one=True)
++    if last and (last["data"] == js or time.time() - last["updated"] < SNAP_GAP):
++        return
++    run("INSERT INTO snapshots(name,data,updated) VALUES(?,?,?)", (name, js, time.time()), write=True)
++    run("DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT ?)", (SNAP_MAX,), write=True)
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 4c9587d..f3cf364 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -379,9 +379,24 @@ def autosave_get():
+ def autosave_put(b: dict):
+     import time
+     db.run("INSERT INTO kv(key,data,updated) VALUES('autosave',?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data, updated=excluded.updated", (json.dumps(b, ensure_ascii=False), time.time()), write=True)
++    if b.get("p"):
++        db.snapshot(str(b.get("name") or "")[:80], b["p"])
+     return {"ok": True}
+ 
+ 
++@app.get("/api/history")
++def history():
++    return db.run("SELECT id,name,updated FROM snapshots ORDER BY id DESC")
++
++
++@app.get("/api/history/{sid}")
++def history_get(sid: int):
++    r = db.run("SELECT * FROM snapshots WHERE id=?", (sid,), one=True)
++    if not r:
++        raise ControlLabError("该历史版本已不存在")
++    return {**r, "data": json.loads(r["data"])}
++
++
+ @app.get("/api/systems/{kind}")
+ def systems(kind: str):
+     return [{**r, "data": json.loads(r["data"])} for r in db.run("SELECT id,title,data,updated FROM systems WHERE kind=? ORDER BY updated DESC", (kind,))]
+diff --git a/frontend/index.html b/frontend/index.html
+index 1acf532..2bb5290 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -16,6 +16,7 @@
+   </head>
+   <body>
+     <div id="root"></div>
++    <div id="print-root"></div>
+     <script type="module" src="/src/main.tsx"></script>
+   </body>
+ </html>
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+new file mode 100644
+index 0000000..d831a7b
+--- /dev/null
++++ b/frontend/src/App.tsx
+@@ -0,0 +1,253 @@
++import { Activity, BookOpen, Box, ChartLine, ChartSpline, CircleHelp, Download, FileText, FolderOpen, FunctionSquare, Gauge, History, Keyboard, ListChecks, Maximize, Menu as MenuIcon, Minimize, Moon, MoreHorizontal, Orbit, FilePlus, Redo2, Save, Settings, SlidersHorizontal, Sun, Undo2, Upload, Waypoints } from 'lucide-react'
++import { AnimatePresence } from 'framer-motion'
++import { Component, Suspense, lazy, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react'
++import { Button, IconBtn, Menu, Toasts, cx } from './components/ui'
++import { api } from './lib/api'
++import { useDark, useMobile } from './lib/theme'
++import type { ModuleId } from './lib/types'
++import { exportJson, importFile, newProject, pickFile, present, save } from './shell/actions'
++import { Dialogs } from './shell/dialogs'
++import { DEFAULT, sanitize, useProject } from './store/project'
++import { useUi } from './store/ui'
++import TfModule from './modules/tf'
++import TimeModule from './modules/time'
++import RlocusModule from './modules/rlocus'
++import BodeModule from './modules/bode'
++import NyquistModule from './modules/nyquist'
++import RouthModule from './modules/routh'
++import PidModule from './modules/pid'
++import CompModule from './modules/comp'
++import ExamplesModule from './modules/examples'
++import HelpModule from './modules/help'
++
++const MODS: { g: string; items: { id: ModuleId; t: string; I: ComponentType<{ size?: number; className?: string }>; C: ComponentType }[] }[] = [
++  { g: '建模', items: [{ id: 'tf', t: '传递函数', I: FunctionSquare, C: TfModule }] },
++  { g: '分析', items: [{ id: 'time', t: '时域分析', I: ChartLine, C: TimeModule }, { id: 'rlocus', t: '根轨迹', I: Waypoints, C: RlocusModule }, { id: 'bode', t: '伯德图', I: ChartSpline, C: BodeModule }, { id: 'nyquist', t: '奈奎斯特图', I: Orbit, C: NyquistModule }, { id: 'routh', t: '劳斯判据', I: ListChecks, C: RouthModule }] },
++  { g: '设计', items: [{ id: 'pid', t: 'PID 控制器', I: SlidersHorizontal, C: PidModule }, { id: 'comp', t: '串联校正', I: Gauge, C: CompModule }] },
++  { g: '实验与学习', items: [{ id: 'lab', t: '3D 物理实验室', I: Box, C: lazy(() => import('./modules/lab')) }, { id: 'examples', t: '例题库', I: BookOpen, C: ExamplesModule }, { id: 'help', t: '帮助', I: CircleHelp, C: HelpModule }] },
++]
++const ALL = MODS.flatMap((g) => g.items)
++
++class Boundary extends Component<{ children: ReactNode }, { e: Error | null }> {
++  state = { e: null as Error | null }
++  static getDerivedStateFromError(e: Error) {
++    return { e }
++  }
++  componentDidCatch(e: Error) {
++    console.error(e)
++  }
++  render() {
++    if (!this.state.e) return this.props.children
++    return (
++      <div className="flex h-full flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
++        <p className="text-md font-semibold">这个页面显示出错了</p>
++        <p className="max-w-md text-sm text-ink3">{this.state.e.message}</p>
++        <div className="flex gap-2">
++          <Button onClick={() => { useProject.getState().undo(); this.setState({ e: null }) }}>撤销上一步并重试</Button>
++          <Button kind="primary" onClick={() => this.setState({ e: null })}>重试</Button>
++        </div>
++      </div>
++    )
++  }
++}
++
++function Sidebar({ wide }: { wide: boolean }) {
++  const { module, go } = useUi()
++  return (
++    <nav aria-label="功能模块" className="flex h-full flex-col overflow-y-auto py-1">
++      {MODS.map((g, i) => (
++        <div key={g.g} className={cx('px-1.5 py-1', i > 0 && !wide && 'border-t border-line')}>
++          {wide && <div className="px-2 pt-1.5 pb-1 text-xs text-ink3">{g.g}</div>}
++          {g.items.map(({ id, t, I }) => (
++            <button key={id} type="button" title={wide ? undefined : t} aria-label={t} aria-current={module === id ? 'page' : undefined} onClick={() => go(id)} className={cx('mb-0.5 flex h-8 w-full items-center gap-2.5 rounded-md text-base', wide ? 'px-2' : 'justify-center', module === id ? 'bg-accent-soft font-medium text-accent' : 'text-ink2 hover:bg-hover hover:text-ink')}>
++              <I size={17} className="shrink-0" />
++              {wide && t}
++            </button>
++          ))}
++        </div>
++      ))}
++    </nav>
++  )
++}
++
++function TopBar({ mobile }: { mobile: boolean }) {
++  const s = useProject()
++  const ui = useUi()
++  const dark = useDark()
++  const D = (d: typeof ui.dialog) => () => ui.set({ dialog: d })
++  return (
++    <header className="flex h-11 shrink-0 items-center gap-0.5 border-b border-line bg-panel px-2">
++      <IconBtn label={ui.nav ? '收起导航' : '展开导航'} onClick={() => (mobile ? ui.set({ mobileNav: !ui.mobileNav }) : ui.set({ nav: !ui.nav }))}><MenuIcon size={17} /></IconBtn>
++      {!mobile && <span className="mr-2 ml-1 text-md font-semibold tracking-tight">ControlLab</span>}
++      <button type="button" onClick={D('save')} title="修改项目名称" className="flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-base hover:bg-hover">
++        <span className="truncate">{s.name}</span>
++        {s.dirty && <span className="shrink-0 text-xs text-ink3">未保存</span>}
++      </button>
++      <span className="flex-1" />
++      {!mobile && <>
++        <IconBtn label="新建项目" onClick={newProject}><FilePlus size={16} /></IconBtn>
++        <IconBtn label="打开项目（Ctrl+O）" onClick={D('projects')}><FolderOpen size={16} /></IconBtn>
++        <IconBtn label="保存（Ctrl+S）" onClick={() => void save()}><Save size={16} /></IconBtn>
++        <span className="mx-1 h-5 border-l border-line" />
++      </>}
++      <IconBtn label="撤销（Ctrl+Z）" disabled={!s.past.length} onClick={s.undo}><Undo2 size={16} /></IconBtn>
++      <IconBtn label="重做（Ctrl+Y）" disabled={!s.future.length} onClick={s.redo}><Redo2 size={16} /></IconBtn>
++      {!mobile && <>
++        <span className="mx-1 h-5 border-l border-line" />
++        <Button kind="ghost" onClick={D('export')}><Download size={15} />导出</Button>
++        <Button kind="ghost" onClick={D('report')}><FileText size={15} />实验报告</Button>
++        <Button kind="ghost" onClick={() => present(true)}><Maximize size={15} />演示</Button>
++        <IconBtn label={dark ? '切换到浅色主题' : '切换到深色主题'} onClick={() => ui.set({ theme: dark ? 'light' : 'dark' })}>{dark ? <Sun size={16} /> : <Moon size={16} />}</IconBtn>
++      </>}
++      <Menu
++        trigger={(open, on) => <IconBtn label="更多" active={on} onClick={open}><MoreHorizontal size={17} /></IconBtn>}
++        items={[
++          ...(mobile ? [
++            { t: '新建项目', icon: <FilePlus size={15} />, run: newProject }, { t: '打开项目', icon: <FolderOpen size={15} />, run: D('projects') }, { t: '保存', icon: <Save size={15} />, run: () => void save() }, '-' as const,
++            { t: '导出图像与数据', icon: <Download size={15} />, run: D('export') }, { t: '实验报告', icon: <FileText size={15} />, run: D('report') }, { t: dark ? '浅色主题' : '深色主题', icon: <Sun size={15} />, run: () => ui.set({ theme: dark ? 'light' : 'dark' }) }, '-' as const,
++          ] : []),
++          { t: '导入项目文件', icon: <Upload size={15} />, run: pickFile },
++          { t: '导出项目文件', icon: <Download size={15} />, run: exportJson },
++          { t: '历史版本', icon: <History size={15} />, run: D('history') },
++          '-',
++          { t: '设置', icon: <Settings size={15} />, run: D('settings') },
++          { t: '键盘快捷键', icon: <Keyboard size={15} />, run: D('keys') },
++          { t: '帮助', k: 'F1', icon: <CircleHelp size={15} />, run: () => ui.go('help') },
++        ]}
++      />
++    </header>
++  )
++}
++
++function useShortcuts() {
++  useEffect(() => {
++    const f = (e: KeyboardEvent) => {
++      const ui = useUi.getState()
++      const s = useProject.getState()
++      const k = e.key.toLowerCase()
++      const inField = /^(INPUT|TEXTAREA)$/.test((e.target as HTMLElement).tagName) && (e.target as HTMLInputElement).type !== 'range'
++      const act = (g: () => void) => {
++        e.preventDefault()
++        g()
++      }
++      if (e.key === 'F9') return act(() => present())
++      if (e.key === 'F1') return act(() => ui.go('help'))
++      if (e.key === 'Escape' && ui.present) return act(() => present(false))
++      if (ui.dialog) return
++      if (e.altKey && !e.ctrlKey && /^Digit[1-9]$/.test(e.code)) return act(() => ui.go(ALL[Number(e.code[5]) - 1].id))
++      if (e.altKey && !e.ctrlKey && e.code === 'KeyT') return act(() => ui.set({ mode: ui.mode === 'sim' ? 'teach' : 'sim' }))
++      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
++      if (k === 's') act(() => void save())
++      else if (k === 'o') act(() => ui.set({ dialog: 'projects' }))
++      else if (k === 'e') act(() => ui.set({ dialog: 'export' }))
++      else if (k === 'p') act(() => ui.set({ dialog: 'report' }))
++      else if (k === 'j') act(() => ui.set({ bottomOpen: !ui.bottomOpen }))
++      else if (k === '\\') act(() => ui.set({ rightOpen: !ui.rightOpen }))
++      // 文本框内的撤销交给浏览器处理
++      else if (!inField && k === 'z') act(e.shiftKey ? s.redo : s.undo)
++      else if (!inField && k === 'y') act(s.redo)
++    }
++    addEventListener('keydown', f)
++    const fs = () => !document.fullscreenElement && useUi.getState().present && useUi.getState().set({ present: false })
++    document.addEventListener('fullscreenchange', fs)
++    return () => {
++      removeEventListener('keydown', f)
++      document.removeEventListener('fullscreenchange', fs)
++    }
++  }, [])
++}
++
++/** 自动保存、启动恢复与输入历史 */
++function useAutosave() {
++  const [ready, setReady] = useState(false)
++  const [state, setState] = useState<'ok' | 'saving' | 'error'>('ok')
++  const p = useProject((s) => s.p)
++  const { name, id, exampleId, dirty } = useProject()
++  useEffect(() => {
++    const t = setTimeout(() => setReady(true), 4000)
++    api('/autosave').then(({ data }) => {
++      if (data?.p) {
++        useProject.getState().load(sanitize(DEFAULT, data.p) ?? {}, { name: data.name, id: data.id, exampleId: data.exampleId })
++        useProject.setState({ past: [], dirty: !!data.dirty })
++      }
++    }, () => setState('error')).finally(() => {
++      clearTimeout(t)
++      setReady(true)
++    })
++    return () => clearTimeout(t)
++  }, [])
++  const first = useRef(true)
++  useEffect(() => {
++    if (!ready) return
++    if (first.current) {
++      first.current = false
++      return
++    }
++    setState('saving')
++    const t = setTimeout(() => void api('/autosave', { p, name, id, exampleId, dirty }, 'PUT').then(() => setState('ok'), () => setState('error')), 1000)
++    return () => clearTimeout(t)
++  }, [ready, p, name, id, exampleId, dirty])
++  const { expr, num, den, zeros, poles, gain, h, mode } = p.system
++  useEffect(() => {
++    if (!ready) return
++    const t = setTimeout(() => void api('/systems/history', { system: useProject.getState().p.system }).catch(() => {}), 2000)
++    return () => clearTimeout(t)
++  }, [ready, expr, num, den, zeros, poles, gain, h, mode])
++  return { ready, state }
++}
++
++export default function App() {
++  const ui = useUi()
++  const dark = useDark()
++  const mobile = useMobile()
++  const { ready, state } = useAutosave()
++  useShortcuts()
++  useEffect(() => {
++    document.documentElement.dataset.theme = dark ? 'dark' : 'light'
++  }, [dark])
++  useEffect(() => {
++    document.documentElement.style.setProperty('--ui-scale', String(ui.scale))
++  }, [ui.scale])
++  useEffect(() => {
++    const over = (e: DragEvent) => e.dataTransfer?.types.includes('Files') && e.preventDefault()
++    const drop = (e: DragEvent) => {
++      const f = e.dataTransfer?.files[0]
++      if (f) {
++        e.preventDefault()
++        void importFile(f)
++      }
++    }
++    addEventListener('dragover', over)
++    addEventListener('drop', drop)
++    return () => {
++      removeEventListener('dragover', over)
++      removeEventListener('drop', drop)
++    }
++  }, [])
++  const M = ALL.find((m) => m.id === ui.module) ?? ALL[0]
++  return (
++    <div className="flex h-full flex-col">
++      {!ui.present && <TopBar mobile={mobile} />}
++      <div className="flex min-h-0 flex-1">
++        {!mobile && !ui.present && <div className={cx('shrink-0 border-r border-line bg-panel', ui.nav ? 'w-44' : 'w-12')}><Sidebar wide={ui.nav} /></div>}
++        {mobile && ui.mobileNav && (
++          <div className="fixed inset-0 z-40 bg-black/35" onClick={() => ui.set({ mobileNav: false })}>
++            <div className="h-full w-60 bg-panel shadow-xl" onClick={(e) => e.stopPropagation()}><Sidebar wide /></div>
++          </div>
++        )}
++        <Boundary key={M.id}>{ready ? <Suspense fallback={<p className="flex-1 self-center text-center text-ink3">正在加载三维引擎…</p>}><M.C /></Suspense> : <p className="flex-1 self-center text-center text-ink3">正在恢复上次的工作…</p>}</Boundary>
++      </div>
++      {ui.present ? (
++        <button type="button" onClick={() => present(false)} className="fixed right-3 bottom-3 z-40 flex h-8 items-center gap-1.5 rounded-md border border-line2 bg-panel px-3 text-sm text-ink2 opacity-40 hover:opacity-100"><Minimize size={15} />退出演示</button>
++      ) : (
++        <footer className="flex h-6 shrink-0 items-center gap-3 border-t border-line bg-panel px-3 text-xs text-ink3">
++          <span className={cx('flex items-center gap-1', state === 'error' && 'font-medium text-bad')}><Activity size={12} />{state === 'error' ? '计算服务未连接，请确认启动窗口没有关闭' : state === 'saving' ? '正在自动保存…' : '已自动保存到本机'}</span>
++          <span className="flex-1" />
++          {!mobile && <span>拖动平移，滚轮缩放，双击复位</span>}
++        </footer>
++      )}
++      <AnimatePresence>{ui.dialog && <Dialogs key={ui.dialog} />}</AnimatePresence>
++      <Toasts />
++    </div>
++  )
++}
+diff --git a/frontend/src/lab/engine.test.ts b/frontend/src/lab/engine.test.ts
+new file mode 100644
+index 0000000..e84ee20
+--- /dev/null
++++ b/frontend/src/lab/engine.test.ts
+@@ -0,0 +1,76 @@
++import { describe, expect, it } from 'vitest'
++import { DEFAULT } from '../store/project'
++import type { LabKind } from '../lib/types'
++import { DT, LAB, Sim, defaults, deriv, rk4 } from './engine'
++import fixtures from './fixtures.json'
++
++const U: Record<string, (t: number) => number> = { zero: () => 0, const: () => 12, sin: (t) => 5 * Math.sin(3 * t), small: (t) => 0.1 * Math.sin(3 * t) }
++
++describe('RK4 与 SciPy DOP853 参考解一致', () => {
++  for (const [i, f] of fixtures.entries())
++    it(`${i + 1} ${f.kind}`, () => {
++      const kind = f.kind as LabKind
++      const p = { ...defaults(kind), ...(f.params as object) }
++      // 把时间扩充为状态，使输入在 RK 各级取到正确时刻
++      const g = (z: number[]) => [...deriv(kind, z.slice(0, -1), U[f.u](z.at(-1)!), p, { f: 0, f2: 0 }), 1]
++      let z = [...f.x0, 0]
++      let n = 0
++      f.t.forEach((t, j) => {
++        for (; n < Math.round(t / DT); n++) z = rk4(g, z, DT)
++        f.x[j].forEach((v, k) => expect(Math.abs(z[k] - v)).toBeLessThan(1e-6 * Math.max(1, Math.abs(v))))
++      })
++    })
++})
++
++const mk = (k: LabKind, x0: number[], ref = {}) => new Sim(k, defaults(k), DEFAULT.lab.ctrl[k], ref, x0)
++
++describe('默认控制器的闭环行为', () => {
++  it('倒立摆从 10° 恢复直立并回到原点', () => {
++    const s = mk('pendulum', [0, 0, (10 * Math.PI) / 180, 0])
++    s.advance(10)
++    expect(Math.abs(s.x[2])).toBeLessThan(1e-3)
++    expect(Math.abs(s.x[0])).toBeLessThan(1e-2)
++  })
++  it('倒立摆受推动后仍能恢复', () => {
++    const s = mk('pendulum', [0, 0, 0, 0])
++    for (const k of LAB.pendulum.kicks) {
++      s.kick(k.id)
++      s.advance(8)
++      expect(Math.abs(s.x[2])).toBeLessThan(5e-3)
++    }
++  })
++  it('不加控制时倒立摆倒下', () => {
++    const s = mk('pendulum', [0, 0, 0.05, 0])
++    s.c = { mode: 'off' }
++    s.advance(1.5)
++    expect(Math.abs(s.x[2])).toBeGreaterThan(1)
++  })
++  it('电机转速无静差，加负载后恢复', () => {
++    const s = mk('motor', [0, 0])
++    s.advance(3)
++    expect(s.x[1]).toBeCloseTo(60, 2)
++    s.kick('load')
++    s.advance(3)
++    expect(s.x[1]).toBeCloseTo(60, 2)
++    expect(s.x[0]).toBeCloseTo((0.2 + 0.0001 * 60) / 0.05, 2)
++  })
++  it('水箱液位到达设定值，稳态电压与解析值一致', () => {
++    const s = mk('tank', [0.4])
++    s.advance(600)
++    expect(s.x[0]).toBeCloseTo(1, 3)
++    expect(s.u).toBeCloseTo((0.004 * Math.sqrt(2 * 9.81)) / 0.002, 2)
++  })
++  it('球杆系统把小球带回目标', () => {
++    const s = mk('ballbeam', [0.25, 0, 0, 0], { ballbeam: 0.1 })
++    s.advance(10)
++    expect(s.x[0]).toBeCloseTo(0.1, 3)
++  })
++  it('弹簧自由振动的能量衰减符合解析解', () => {
++    const s = mk('msd', [0.5, 0])
++    s.advance(5)
++    const z = 0.8 / 2
++    const wd = Math.sqrt(20 - z * z)
++    const x = 0.5 * Math.exp(-z * 5) * (Math.cos(wd * 5) + (z / wd) * Math.sin(wd * 5))
++    expect(s.x[0]).toBeCloseTo(x, 6)
++  })
++})
+diff --git a/frontend/src/lab/engine.ts b/frontend/src/lab/engine.ts
+new file mode 100644
+index 0000000..5280bd6
+--- /dev/null
++++ b/frontend/src/lab/engine.ts
+@@ -0,0 +1,296 @@
++/**
++ * 3D 实验室物理引擎。
++ *
++ * 对完整的非线性微分方程用四阶龙格-库塔法定步长积分，动画只读取积分得到的状态，不含任何预设轨迹。
++ * 方程与 backend/app/core/lab.py 完全一致，engine.test.ts 用 SciPy DOP853 高精度解逐点校验。
++ */
++import type { LabCtrl, LabKind } from '../lib/types'
++
++export type P = Record<string, number>
++export interface ParamDef {
++  k: string
++  name: string
++  tex: string
++  unit: string
++  min: number
++  max: number
++  def: number
++}
++interface Meta {
++  title: string
++  states: { name: string; unit: string; show?: number }[]
++  params: ParamDef[]
++  /** 执行器 */
++  u: { name: string; unit: string; min: number; max: number }
++  ref: { name: string; unit: string; min: number; max: number; def: number }
++  init: { i: number; name: string; unit: string; min: number; max: number; def: number; show?: number }[]
++  kicks: { id: string; t: string }[]
++  /** 曲线：状态序号 */
++  plots: { i: number; label: string; ref?: boolean }[]
++}
++const DEG = 180 / Math.PI
++const par = (k: string, name: string, tex: string, unit: string, min: number, max: number, def: number): ParamDef => ({ k, name, tex, unit, min, max, def })
++
++export const RAIL = 2.4 // 倒立摆导轨半长 m
++export const BEAM = 0.5 // 球杆半长 m
++export const TANK_H = 2 // 水箱高度 m
++export const MSD_LIM = 1.2 // 质量块最大行程 m
++
++export const LAB: Record<LabKind, Meta> = {
++  pendulum: {
++    title: '一级倒立摆',
++    states: [{ name: '小车位置 x', unit: 'm' }, { name: '小车速度', unit: 'm/s' }, { name: '摆角 θ', unit: '°', show: DEG }, { name: '摆角速度', unit: '°/s', show: DEG }],
++    params: [par('M', '小车质量', 'M', 'kg', 0.3, 5, 1), par('m', '摆杆质量', 'm', 'kg', 0.05, 1, 0.2), par('l', '半杆长', 'l', 'm', 0.2, 1, 0.5), par('b', '小车摩擦系数', 'b', 'N·s/m', 0, 2, 0.1), par('g', '重力加速度', 'g', 'm/s²', 1.6, 20, 9.81)],
++    u: { name: '控制力 F', unit: 'N', min: -40, max: 40 },
++    ref: { name: '小车目标位置', unit: 'm', min: -1.5, max: 1.5, def: 0 },
++    init: [{ i: 2, name: '初始摆角', unit: '°', min: -180, max: 180, def: 10, show: DEG }, { i: 0, name: '初始位置', unit: 'm', min: -2, max: 2, def: 0 }],
++    kicks: [{ id: 'pole+', t: '向右推摆杆' }, { id: 'pole-', t: '向左推摆杆' }, { id: 'cart+', t: '向右推小车' }, { id: 'cart-', t: '向左推小车' }],
++    plots: [{ i: 0, label: '位置 x (m)', ref: true }, { i: 2, label: '摆角 θ (°)' }],
++  },
++  motor: {
++    title: '直流电机',
++    states: [{ name: '电枢电流 i', unit: 'A' }, { name: '转速 ω', unit: 'rad/s' }],
++    params: [par('R', '电枢电阻', 'R', 'Ω', 0.2, 5, 1), par('L', '电枢电感', 'L', 'H', 0.002, 0.1, 0.01), par('Kt', '转矩系数', 'K_t', 'N·m/A', 0.01, 0.2, 0.05), par('Ke', '反电势系数', 'K_e', 'V·s/rad', 0.01, 0.2, 0.05), par('J', '转动惯量', 'J', 'kg·m²', 0.0001, 0.005, 0.0005), par('b', '粘性摩擦', 'b', 'N·m·s/rad', 0, 0.002, 0.0001)],
++    u: { name: '电枢电压', unit: 'V', min: -24, max: 24 },
++    ref: { name: '目标转速', unit: 'rad/s', min: -200, max: 200, def: 60 },
++    init: [{ i: 1, name: '初始转速', unit: 'rad/s', min: -200, max: 200, def: 0 }],
++    kicks: [{ id: 'load', t: '突加/卸除负载' }, { id: 'hit', t: '瞬时制动冲击' }],
++    plots: [{ i: 1, label: '转速 ω (rad/s)', ref: true }, { i: 0, label: '电流 i (A)' }],
++  },
++  msd: {
++    title: '弹簧-质量-阻尼',
++    states: [{ name: '位移 x', unit: 'm' }, { name: '速度 v', unit: 'm/s' }],
++    params: [par('m', '质量', 'm', 'kg', 0.2, 5, 1), par('c', '阻尼系数', 'c', 'N·s/m', 0, 20, 0.8), par('k', '弹簧刚度', 'k', 'N/m', 2, 100, 20)],
++    u: { name: '外力 F', unit: 'N', min: -100, max: 100 },
++    ref: { name: '目标位移', unit: 'm', min: -0.8, max: 0.8, def: 0.4 },
++    init: [{ i: 0, name: '初始位移', unit: 'm', min: -1, max: 1, def: 0.5 }, { i: 1, name: '初始速度', unit: 'm/s', min: -4, max: 4, def: 0 }],
++    kicks: [{ id: 'hit+', t: '向右敲击' }, { id: 'hit-', t: '向左敲击' }],
++    plots: [{ i: 0, label: '位移 x (m)', ref: true }, { i: 1, label: '速度 v (m/s)' }],
++  },
++  tank: {
++    title: '水箱液位',
++    states: [{ name: '液位 h', unit: 'm' }],
++    params: [par('A', '水箱截面积', 'A', 'm²', 0.1, 1, 0.5), par('a', '出水口面积', 'a', 'm²', 0.0005, 0.01, 0.004), par('g', '重力加速度', 'g', 'm/s²', 1.6, 20, 9.81), par('Kq', '水泵流量系数', 'K_q', 'm³/(s·V)', 0.0005, 0.005, 0.002), par('h0', '线性化工作点', 'h_0', 'm', 0.2, 1.8, 1)],
++    u: { name: '水泵电压', unit: 'V', min: 0, max: 24 },
++    ref: { name: '目标液位', unit: 'm', min: 0.1, max: 1.8, def: 1 },
++    init: [{ i: 0, name: '初始液位', unit: 'm', min: 0, max: 2, def: 0.4 }],
++    kicks: [{ id: 'valve', t: '打开/关闭旁路阀' }, { id: 'pour', t: '倒入一桶水' }],
++    plots: [{ i: 0, label: '液位 h (m)', ref: true }],
++  },
++  ballbeam: {
++    title: '球杆系统',
++    states: [{ name: '小球位置 r', unit: 'm' }, { name: '小球速度', unit: 'm/s' }, { name: '梁角 φ', unit: '°', show: DEG }, { name: '梁角速度', unit: '°/s', show: DEG }],
++    params: [par('m', '小球质量', 'm', 'kg', 0.01, 0.5, 0.05), par('Rb', '小球半径', 'R_b', 'm', 0.01, 0.04, 0.02), par('g', '重力加速度', 'g', 'm/s²', 1.6, 20, 9.81), par('ws', '舵机自然频率', '\\omega_s', 'rad/s', 4, 40, 12), par('zs', '舵机阻尼比', '\\zeta_s', '', 0.3, 1.5, 0.8)],
++    u: { name: '梁角指令', unit: 'rad', min: -0.5, max: 0.5 },
++    ref: { name: '小球目标位置', unit: 'm', min: -0.4, max: 0.4, def: 0 },
++    init: [{ i: 0, name: '初始位置', unit: 'm', min: -0.45, max: 0.45, def: 0.25 }],
++    kicks: [{ id: 'ball+', t: '向右拨动小球' }, { id: 'ball-', t: '向左拨动小球' }],
++    plots: [{ i: 0, label: '位置 r (m)', ref: true }, { i: 2, label: '梁角 φ (°)' }],
++  },
++}
++export const defaults = (k: LabKind): P => Object.fromEntries(LAB[k].params.map((q) => [q.k, q.def]))
++
++/** 扰动量：f 为作用力/负载转矩/旁路开度，f2 为作用在摆杆端部的水平力 */
++export interface Dist {
++  f: number
++  f2: number
++}
++
++export function deriv(kind: LabKind, x: number[], u: number, p: P, d: Dist): number[] {
++  switch (kind) {
++    case 'pendulum': {
++      const { M, m, l, b, g } = p
++      const [, v, th, w] = x
++      const s = Math.sin(th)
++      const c = Math.cos(th)
++      const a11 = M + m
++      const a12 = m * l * c
++      const a22 = (m * l * l) / 3 + m * l * l
++      const r1 = u + d.f + d.f2 - b * v + m * l * w * w * s
++      const r2 = m * g * l * s + d.f2 * 2 * l * c
++      const det = a11 * a22 - a12 * a12
++      return [v, (a22 * r1 - a12 * r2) / det, w, (a11 * r2 - a12 * r1) / det]
++    }
++    case 'motor':
++      return [(u - p.R * x[0] - p.Ke * x[1]) / p.L, (p.Kt * x[0] - p.b * x[1] - d.f) / p.J]
++    case 'msd':
++      return [x[1], (u + d.f - p.c * x[1] - p.k * x[0]) / p.m]
++    case 'tank':
++      return [(p.Kq * u - (p.a + d.f) * Math.sqrt(2 * p.g * Math.max(x[0], 0))) / p.A]
++    case 'ballbeam': {
++      const [r, v, ph, w] = x
++      return [v, (p.m * r * w * w - p.m * p.g * Math.sin(ph) + d.f) / (p.m + 0.4 * p.m), w, p.ws * p.ws * (u - ph) - 2 * p.zs * p.ws * w]
++    }
++  }
++}
++
++export function rk4(f: (x: number[]) => number[], x: number[], h: number): number[] {
++  const ax = (a: number[], k: number[], s: number) => a.map((v, i) => v + s * k[i])
++  const k1 = f(x)
++  const k2 = f(ax(x, k1, h / 2))
++  const k3 = f(ax(x, k2, h / 2))
++  const k4 = f(ax(x, k3, h))
++  return x.map((v, i) => v + (h / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]))
++}
++
++/** 积分步长：0.5 ms，控制器按同一周期采样 */
++export const DT = 0.0005
++const REC = 20 // 每 20 步记录一次（10 ms）
++export const MAXREC = 12000 // 最多保留 120 s
++
++export interface Hist {
++  t: number[]
++  x: number[][]
++  u: number[]
++  r: number[]
++}
++
++export class Sim {
++  t = 0
++  n = 0
++  x: number[]
++  u = 0
++  /** 电机转角、小球滚动等由速度积分得到的显示量 */
++  angle = 0
++  I = 0
++  df = 0
++  prev = NaN
++  d: Dist = { f: 0, f2: 0 }
++  pulses: { until: number; f: number; f2: number }[] = []
++  hold = 0
++  tripped = false
++  event = ''
++  hist: Hist = { t: [], x: [], u: [], r: [] }
++
++  constructor(
++    public kind: LabKind,
++    public p: P,
++    public c: LabCtrl,
++    public ref: P,
++    public x0: number[],
++  ) {
++    this.x = [...x0]
++    this.record()
++  }
++
++  target(): number {
++    return this.ref[this.kind] ?? LAB[this.kind].ref.def
++  }
++
++  /** 控制律 */
++  control(): number {
++    const { kind, c, x } = this
++    const r = this.target()
++    const lim = LAB[kind].u
++    const sat = (v: number) => Math.min(lim.max, Math.max(lim.min, v))
++    if (c.mode === 'off') return sat(this.ref[kind + '_u'] ?? 0)
++    if (kind === 'msd' && c.mode === 'force') {
++      const F = this.ref.msd_F ?? 0
++      const w = this.ref.msd_w ?? 0
++      return sat(w > 0 ? F * Math.sin(w * this.t) : F)
++    }
++    if (kind === 'pendulum' || kind === 'ballbeam') {
++      const K = c.K ?? [0, 0, 0, 0]
++      if (kind === 'pendulum') {
++        // 摆杆越过 60° 后线性控制律不再成立，切除输出；回到 ±20° 内自动投入
++        const th = Math.atan2(Math.sin(x[2]), Math.cos(x[2]))
++        if (Math.abs(th) > Math.PI / 3) this.tripped = true
++        else if (Math.abs(th) < Math.PI / 9) this.tripped = false
++        if (this.tripped) return 0
++        return sat(-(K[0] * (x[0] - r) + K[1] * x[1] + K[2] * th + K[3] * x[3]))
++      }
++      return sat(-(K[0] * (x[0] - r) + K[1] * x[1] + K[2] * x[2] + K[3] * x[3]))
++    }
++    const { kp = 0, ki = 0, kd = 0 } = c
++    const y = kind === 'motor' ? x[1] : x[0]
++    const e = r - y
++    // 微分作用在测量值上；位移实验直接取速度，其余用一阶滤波求导
++    let dy = 0
++    if (kind === 'msd') dy = x[1]
++    else {
++      const Tf = kind === 'motor' ? 0.005 : 0.2
++      if (Number.isNaN(this.prev)) this.prev = y
++      this.df += (DT / Tf) * ((y - this.prev) / DT - this.df)
++      this.prev = y
++      dy = this.df
++    }
++    const v = kp * e + this.I - kd * dy
++    const u = sat(v)
++    if (v === u || (v - u) * e * ki < 0) this.I += ki * e * DT // 条件积分抗饱和
++    return u
++  }
++
++  step() {
++    const { kind, p } = this
++    this.d = { f: this.hold, f2: 0 }
++    this.pulses = this.pulses.filter((q) => q.until > this.t)
++    for (const q of this.pulses) {
++      this.d.f += q.f
++      this.d.f2 += q.f2
++    }
++    this.u = this.control()
++    let x = rk4((z) => deriv(kind, z, this.u, p, this.d), this.x, DT)
++    x = this.limits(x)
++    if (kind === 'motor') this.angle += ((this.x[1] + x[1]) / 2) * DT
++    if (kind === 'ballbeam') this.angle -= (x[0] - this.x[0]) / p.Rb
++    this.x = x
++    this.n++
++    this.t = this.n * DT
++    if (this.n % REC === 0) this.record()
++  }
++
++  /** 机械限位：端部碰撞按非弹性处理 */
++  limits(x: number[]): number[] {
++    const stop = (i: number, L: number, e: number) => {
++      if (Math.abs(x[i]) > L) {
++        x[i] = Math.sign(x[i]) * L
++        if (x[i] * x[i + 1] > 0) x[i + 1] *= -e
++        this.event = '到达机械限位'
++      }
++    }
++    if (this.kind === 'pendulum') stop(0, RAIL - 0.2, 0.2)
++    if (this.kind === 'ballbeam') stop(0, BEAM - this.p.Rb, 0.3)
++    if (this.kind === 'msd') stop(0, MSD_LIM, 0.3)
++    if (this.kind === 'tank') {
++      if (x[0] < 0) x[0] = 0
++      if (x[0] > TANK_H) {
++        x[0] = TANK_H
++        this.event = '水箱已满，正在溢流'
++      }
++    }
++    return x
++  }
++
++  kick(id: string) {
++    const T = 0.1
++    const add = (f: number, f2 = 0, dt = T) => this.pulses.push({ until: this.t + dt, f, f2 })
++    const { kind, p } = this
++    if (id === 'cart+') add(10)
++    if (id === 'cart-') add(-10)
++    if (id === 'pole+') add(0, 4 * p.m)
++    if (id === 'pole-') add(0, -4 * p.m)
++    if (id === 'hit+') add(20 * p.m)
++    if (id === 'hit-') add(-20 * p.m)
++    if (id === 'ball+') add(3 * p.m)
++    if (id === 'ball-') add(-3 * p.m)
++    if (id === 'load') this.hold = this.hold ? 0 : (this.ref.motor_TL ?? 0.2)
++    if (id === 'hit') add(Math.sign(this.x[1] || 1) * 1.5, 0, 0.02)
++    if (id === 'valve') this.hold = this.hold ? 0 : p.a * 0.5
++    if (id === 'pour') this.x[0] = Math.min(TANK_H, this.x[0] + 0.1 / p.A)
++    this.event = kind && ''
++  }
++
++  advance(dt: number) {
++    const n = Math.round(dt / DT)
++    for (let i = 0; i < n; i++) this.step()
++  }
++
++  record() {
++    const h = this.hist
++    h.t.push(this.t)
++    h.x.push([...this.x])
++    h.u.push(this.u)
++    h.r.push(this.target())
++    if (h.t.length > MAXREC + 500) for (const k of ['t', 'x', 'u', 'r'] as const) (h[k] as unknown[]).splice(0, 500)
++  }
++}
+diff --git a/frontend/src/lab/fixtures.json b/frontend/src/lab/fixtures.json
+new file mode 100644
+index 0000000..d234efe
+--- /dev/null
++++ b/frontend/src/lab/fixtures.json
+@@ -0,0 +1,474 @@
++[
++ {
++  "kind": "pendulum",
++  "params": {},
++  "x0": [
++   0,
++   0,
++   0.3,
++   0
++  ],
++  "u": "zero",
++  "t": [
++   0.0,
++   0.3,
++   0.6,
++   0.8999999999999999,
++   1.2,
++   1.5,
++   1.7999999999999998,
++   2.1,
++   2.4,
++   2.6999999999999997,
++   3.0
++  ],
++  "x": [
++   [
++    0.0,
++    0.0,
++    0.3,
++    0.0
++   ],
++   [
++    -0.01847320809925291,
++    -0.12691544287897313,
++    0.5456975144546675,
++    1.8033701185879565
++   ],
++   [
++    -0.05753745344116064,
++    -0.001799589046561443,
++    1.555747231127204,
++    5.258489330721718
++   ],
++   [
++    0.07042478973258755,
++    0.5314078762968681,
++    3.7028251875779428,
++    7.6155458461184535
++   ],
++   [
++    0.09159141908294643,
++    -0.16955589067922505,
++    5.328830636126092,
++    3.360941352983039
++   ],
++   [
++    0.05288384726564423,
++    -0.06276002387929094,
++    5.901779187332782,
++    0.7544495554462146
++   ],
++   [
++    0.05376597652650243,
++    0.06875685804987292,
++    5.87403123373553,
++    -0.9579169522534058
++   ],
++   [
++    0.09187360170977152,
++    0.14274979499970267,
++    5.215077700502646,
++    -3.7462295897545426
++   ],
++   [
++    0.04239113930114553,
++    -0.6317231971268171,
++    3.4556614280777724,
++    -7.925991244172324
++   ],
++   [
++    -0.06470610448442346,
++    0.07120774774570374,
++    1.4044755495411023,
++    -4.7705399603019085
++   ],
++   [
++    -0.02258503987185877,
++    0.10807269726683291,
++    0.5165743399049446,
++    -1.4655129921947567
++   ]
++  ]
++ },
++ {
++  "kind": "pendulum",
++  "params": {
++   "l": 0.7,
++   "m": 0.4,
++   "b": 0.5
++  },
++  "x0": [
++   0.2,
++   0,
++   2.5,
++   1
++  ],
++  "u": "sin",
++  "t": [
++   0.0,
++   0.4,
++   0.8,
++   1.2000000000000002,
++   1.6,
++   2.0,
++   2.4000000000000004,
++   2.8000000000000003,
++   3.2,
++   3.6,
++   4.0
++  ],
++  "x": [
++   [
++    0.2,
++    0.0,
++    2.5,
++    1.0
++   ],
++   [
++    0.41071931054541727,
++    1.1257627119340778,
++    3.4359593209078643,
++    3.146077197330612
++   ],
++   [
++    0.9808615169931703,
++    1.6786263497222635,
++    4.2913705855235635,
++    0.6044718357618069
++   ],
++   [
++    1.6100570563552283,
++    1.0423772829979308,
++    3.756242859111628,
++    -3.377384726235339
++   ],
++   [
++    1.7349605671589026,
++    0.04670029994944805,
++    2.0589375597342077,
++    -3.5308324449129294
++   ],
++   [
++    1.625582514264039,
++    -0.635951665155285,
++    1.4517444519402904,
++    0.5894819984596751
++   ],
++   [
++    1.5109620013593958,
++    0.6949781804824725,
++    2.557591049629016,
++    5.137224111407839
++   ],
++   [
++    1.9877321478368364,
++    1.0129527168183243,
++    4.708505560163593,
++    3.837139875408083
++   ],
++   [
++    2.4697435662692127,
++    1.3889610787173958,
++    5.4411819397953565,
++    0.021856353314085572
++   ],
++   [
++    2.8916874928191567,
++    0.38600801413587643,
++    4.851532883564726,
++    -3.090672693045115
++   ],
++   [
++    2.474358496370396,
++    -2.0093701660311276,
++    2.6947458350158042,
++    -6.779438408366323
++   ]
++  ]
++ },
++ {
++  "kind": "motor",
++  "params": {},
++  "x0": [
++   0,
++   0
++  ],
++  "u": "const",
++  "t": [
++   0.0,
++   0.1,
++   0.2,
++   0.30000000000000004,
++   0.4,
++   0.5,
++   0.6000000000000001,
++   0.7000000000000001,
++   0.8,
++   0.9,
++   1.0
++  ],
++  "x": [
++   [
++    0.0,
++    0.0
++   ],
++   [
++    7.944959468393882,
++    89.29985828348059
++   ],
++   [
++    4.78380977470162,
++    149.0700648955788
++   ],
++   [
++    2.9576493162894506,
++    183.58797896047884
++   ],
++   [
++    1.9030419750681526,
++    203.52206739688458
++   ],
++   [
++    1.294006448911008,
++    215.0339994352137
++   ],
++   [
++    0.9422885557947077,
++    221.6821378578885
++   ],
++   [
++    0.7391715436907904,
++    225.52143645172026
++   ],
++   [
++    0.6218715103018767,
++    227.73863061276919
++   ],
++   [
++    0.5541307647556494,
++    229.01905979212162
++   ],
++   [
++    0.5150104979101675,
++    229.75850738410054
++   ]
++  ]
++ },
++ {
++  "kind": "msd",
++  "params": {},
++  "x0": [
++   0.5,
++   -1
++  ],
++  "u": "sin",
++  "t": [
++   0.0,
++   0.6,
++   1.2,
++   1.7999999999999998,
++   2.4,
++   3.0,
++   3.5999999999999996,
++   4.2,
++   4.8,
++   5.3999999999999995,
++   6.0
++  ],
++  "x": [
++   [
++    0.5,
++    -1.0
++   ],
++   [
++    -0.13796685749092996,
++    0.7198416351701689
++   ],
++   [
++    0.3416824752859226,
++    -0.9058008136573148
++   ],
++   [
++    -0.6650430716019738,
++    -0.39390622763522815
++   ],
++   [
++    0.38749410054940875,
++    2.181883128312895
++   ],
++   [
++    0.2905884999669795,
++    -2.0841217738562183
++   ],
++   [
++    -0.5053593006072626,
++    0.17243950994479046
++   ],
++   [
++    0.04190200671746045,
++    0.9507393218565775
++   ],
++   [
++    0.3332079878393588,
++    0.005282000049653519
++   ],
++   [
++    -0.042091853678610375,
++    -1.1559758292531563
++   ],
++   [
++    -0.4315521340538268,
++    0.42734669996459285
++   ]
++  ]
++ },
++ {
++  "kind": "tank",
++  "params": {},
++  "x0": [
++   0.4
++  ],
++  "u": "const",
++  "t": [
++   0.0,
++   20.0,
++   40.0,
++   60.0,
++   80.0,
++   100.0,
++   120.0,
++   140.0,
++   160.0,
++   180.0,
++   200.0
++  ],
++  "x": [
++   [
++    0.4
++   ],
++   [
++    0.8054076252856653
++   ],
++   [
++    1.0756851867105537
++   ],
++   [
++    1.267142578892782
++   ],
++   [
++    1.4066968811966887
++   ],
++   [
++    1.5101276798942425
++   ],
++   [
++    1.5876113406252477
++   ],
++   [
++    1.646081755581959
++   ],
++   [
++    1.6904317813885748
++   ],
++   [
++    1.7241964767365299
++   ],
++   [
++    1.7499724302667046
++   ]
++  ]
++ },
++ {
++  "kind": "ballbeam",
++  "params": {},
++  "x0": [
++   0.2,
++   0,
++   0.05,
++   0
++  ],
++  "u": "small",
++  "t": [
++   0.0,
++   0.2,
++   0.4,
++   0.6000000000000001,
++   0.8,
++   1.0,
++   1.2000000000000002,
++   1.4000000000000001,
++   1.6,
++   1.8,
++   2.0
++  ],
++  "x": [
++   [
++    0.2,
++    0.0,
++    0.05,
++    0.0
++   ],
++   [
++    0.19421046554313376,
++    -0.05285644099951926,
++    0.03255496372169339,
++    0.07865897610454009
++   ],
++   [
++    0.17777630679329642,
++    -0.12014804889563083,
++    0.06876431156359694,
++    0.20354085620824314
++   ],
++   [
++    0.14255697611264848,
++    -0.23869945428461034,
++    0.09628616246973609,
++    0.055406699626835164
++   ],
++   [
++    0.08125411603028397,
++    -0.37267952996714715,
++    0.0893612252212111,
++    -0.12138828596188626
++   ],
++   [
++    -0.004286351505826635,
++    -0.4737323253085534,
++    0.05085923698984403,
++    -0.2517948736975159
++   ],
++   [
++    -0.10367957446903443,
++    -0.5071971782535383,
++    -0.0054056992597979105,
++    -0.2938898999576301
++   ],
++   [
++    -0.2018416925626484,
++    -0.46170726070868534,
++    -0.05977437909787015,
++    -0.23339288364451813
++   ],
++   [
++    -0.2840432990084883,
++    -0.35224882607361974,
++    -0.09326192524290933,
++    -0.0913753513195929
++   ],
++   [
++    -0.3410049847258365,
++    -0.2171499835221983,
++    -0.09417055878409501,
++    0.08256337581690555
++   ],
++   [
++    -0.3725020570180783,
++    -0.10572747907617668,
++    -0.062182717797426734,
++    0.22766060670744623
++   ]
++  ]
++ }
++]
+\ No newline at end of file
+diff --git a/frontend/src/lab/scenes.ts b/frontend/src/lab/scenes.ts
+new file mode 100644
+index 0000000..4d08205
+--- /dev/null
++++ b/frontend/src/lab/scenes.ts
+@@ -0,0 +1,620 @@
++/** 五个实验的三维场景。所有位置、角度都由物理引擎的状态直接换算，场景本身不含任何动画曲线。 */
++import * as THREE from 'three'
++import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
++import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
++import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js'
++import type { LabKind } from '../lib/types'
++import { BEAM, RAIL, TANK_H, type P, type Sim } from './engine'
++
++type V3 = [number, number, number]
++type Updater = (s: Sim, p: P, ref: number) => void
++const mat = (color: number, metalness = 0.1, roughness = 0.5, extra: object = {}) => new THREE.MeshStandardMaterial({ color, metalness, roughness, ...extra })
++const M = {
++  steel: () => mat(0xb9bec6, 0.9, 0.28),
++  dark: () => mat(0x3a4048, 0.6, 0.45),
++  base: () => mat(0x59626e, 0.35, 0.55),
++  blue: () => mat(0x2563a8, 0.25, 0.4),
++  orange: () => mat(0xd9731a, 0.15, 0.45),
++  brass: () => mat(0xc49a45, 0.9, 0.3),
++  rubber: () => mat(0x22262b, 0, 0.85),
++  white: () => mat(0xe9ecef, 0.05, 0.5),
++  green: () => mat(0x1b8a5a, 0.1, 0.5),
++  red: () => mat(0xc0392b, 0.15, 0.45),
++  water: () => new THREE.MeshPhysicalMaterial({ color: 0x3f8fc9, roughness: 0.08, transparent: true, opacity: 0.72, depthWrite: false }),
++  glass: () => new THREE.MeshPhysicalMaterial({ color: 0xdfeaf2, roughness: 0.04, transparent: true, opacity: 0.2, side: THREE.DoubleSide, depthWrite: false }),
++}
++
++function mesh(g: THREE.BufferGeometry, m: THREE.Material, pos: V3 = [0, 0, 0], rot: V3 = [0, 0, 0], shadow = true) {
++  const o = new THREE.Mesh(g, m)
++  o.position.set(...pos)
++  o.rotation.set(...rot)
++  o.castShadow = shadow
++  o.receiveShadow = shadow
++  return o
++}
++const box = (w: number, h: number, d: number, m: THREE.Material, pos?: V3, r = 0.01) => mesh(new RoundedBoxGeometry(w, h, d, 3, Math.min(r, w / 3, h / 3, d / 3)), m, pos)
++const cyl = (r: number, h: number, m: THREE.Material, pos?: V3, rot?: V3, r2 = r) => mesh(new THREE.CylinderGeometry(r2, r, h, 48), m, pos, rot)
++const Z: V3 = [Math.PI / 2, 0, 0]
++const X: V3 = [0, 0, Math.PI / 2]
++
++/** 文字标牌（画布纹理，字体取系统中文字体） */
++function label(text: string, h = 0.09, color = '#3c4650') {
++  const c = document.createElement('canvas')
++  const g = c.getContext('2d')!
++  const font = "500 48px 'Microsoft YaHei','PingFang SC','WenQuanYi Zen Hei',sans-serif"
++  g.font = font
++  c.width = Math.ceil(g.measureText(text).width) + 16
++  c.height = 64
++  g.font = font
++  g.fillStyle = color
++  g.textBaseline = 'middle'
++  g.fillText(text, 8, 34)
++  const t = new THREE.CanvasTexture(c)
++  t.colorSpace = THREE.SRGBColorSpace
++  t.anisotropy = 4
++  const o = new THREE.Mesh(new THREE.PlaneGeometry((h * c.width) / c.height, h), new THREE.MeshBasicMaterial({ map: t, transparent: true, depthWrite: false }))
++  return o
++}
++
++/** 沿 x 方向的刻度尺 */
++function ruler(from: number, to: number, major: number, minor: number, unit: string, size = 0.05) {
++  const g = new THREE.Group()
++  const m = M.dark()
++  g.add(box(to - from + 0.04, 0.012, size * 1.6, M.white(), [(from + to) / 2, 0, 0], 0.003))
++  const n = Math.round((to - from) / minor)
++  const k = Math.round(major / minor)
++  for (let i = 0; i <= n; i++) {
++    const x = from + i * minor
++    const big = i % k === 0
++    g.add(mesh(new THREE.BoxGeometry(big ? 0.006 : 0.003, 0.002, size * (big ? 0.8 : 0.45)), m, [x, 0.0075, -size * 0.35 + (big ? 0 : -size * 0.15)], [0, 0, 0], false))
++    if (big) {
++      const t = label(`${Number(x.toFixed(2))}${i === n ? ' ' + unit : ''}`.replace('-', '−'), size * 1.5)
++      t.position.set(x, 0.009, size * 1.7)
++      t.rotation.x = -Math.PI / 2
++      g.add(t)
++    }
++  }
++  return g
++}
++
++/** 沿曲线生成的管，逐帧更新顶点 */
++class Tube {
++  mesh: THREE.Mesh
++  private pos: THREE.BufferAttribute
++  constructor(
++    private n: number,
++    private k: number,
++    m: THREE.Material,
++  ) {
++    const g = new THREE.BufferGeometry()
++    this.pos = new THREE.BufferAttribute(new Float32Array((n + 1) * (k + 1) * 3), 3)
++    g.setAttribute('position', this.pos)
++    const idx: number[] = []
++    for (let i = 0; i < n; i++)
++      for (let j = 0; j < k; j++) {
++        const a = i * (k + 1) + j
++        idx.push(a, a + k + 1, a + 1, a + 1, a + k + 1, a + k + 2)
++      }
++    g.setIndex(idx)
++    this.mesh = new THREE.Mesh(g, m)
++    this.mesh.castShadow = true
++    this.mesh.frustumCulled = false
++  }
++  set(f: (s: number) => V3, r: (s: number) => number) {
++    const a = new THREE.Vector3()
++    const b = new THREE.Vector3()
++    const t = new THREE.Vector3()
++    const u = new THREE.Vector3()
++    const v = new THREE.Vector3()
++    const up = new THREE.Vector3(0, 0, 1)
++    for (let i = 0; i <= this.n; i++) {
++      const s = i / this.n
++      a.set(...f(Math.max(0, s - 1e-3)))
++      b.set(...f(Math.min(1, s + 1e-3)))
++      t.subVectors(b, a).normalize()
++      u.crossVectors(up, t)
++      if (u.lengthSq() < 1e-6) u.set(1, 0, 0)
++      u.normalize()
++      v.crossVectors(t, u)
++      const c = f(s)
++      const R = r(s)
++      for (let j = 0; j <= this.k; j++) {
++        const q = (j / this.k) * 2 * Math.PI
++        const cs = Math.cos(q) * R
++        const sn = Math.sin(q) * R
++        this.pos.setXYZ(i * (this.k + 1) + j, c[0] + u.x * cs + v.x * sn, c[1] + u.y * cs + v.y * sn, c[2] + u.z * cs + v.z * sn)
++      }
++    }
++    this.pos.needsUpdate = true
++    this.mesh.geometry.computeVertexNormals()
++  }
++}
++
++/** 力的箭头，长度与大小成正比 */
++class Arrow {
++  g = new THREE.Group()
++  private shaft: THREE.Mesh
++  private head: THREE.Mesh
++  constructor(m: THREE.Material, r = 0.012) {
++    this.shaft = cyl(r, 1, m, [0.5, 0, 0], X)
++    this.head = mesh(new THREE.ConeGeometry(r * 2.6, r * 7, 24), m, [1, 0, 0], [0, 0, -Math.PI / 2])
++    this.shaft.castShadow = this.head.castShadow = false
++    this.g.add(this.shaft, this.head)
++    this.r = r
++  }
++  private r: number
++  set(len: number) {
++    const L = Math.abs(len)
++    this.g.visible = L > 0.01
++    this.g.rotation.y = len < 0 ? Math.PI : 0
++    this.shaft.scale.y = L
++    this.shaft.position.x = L / 2
++    this.head.position.x = L + this.r * 3
++  }
++}
++
++const marker = (h = 0.1) => mesh(new THREE.ConeGeometry(h * 0.4, h, 4), M.red(), [0, 0, 0], [0, Math.PI / 4, 0])
++
++type Built = { cam: V3; look: V3; far?: number; update: Updater }
++type Builder = (g: THREE.Group, p: P) => Built
++
++const pendulum: Builder = (g, p) => {
++  const Y = 0.55
++  for (const x of [-RAIL - 0.05, RAIL + 0.05]) {
++    g.add(box(0.1, Y + 0.08, 0.34, M.base(), [x, (Y + 0.08) / 2, 0], 0.015), box(0.34, 0.04, 0.5, M.dark(), [x, 0.02, 0], 0.01))
++    g.add(cyl(0.03, 0.05, M.rubber(), [x - Math.sign(x) * 0.075, Y, 0], X))
++  }
++  for (const z of [-0.1, 0.1]) g.add(cyl(0.016, 2 * RAIL + 0.1, M.steel(), [0, Y, z], X))
++  const ru = ruler(-2, 2, 0.5, 0.1, 'm', 0.06)
++  ru.position.set(0, 0.012, 0.42)
++  g.add(ru)
++  const cart = new THREE.Group()
++  const s = Math.cbrt(p.M)
++  const cw = 0.34
++  const ch = 0.1 * Math.min(1.7, Math.max(0.8, s))
++  cart.add(box(cw, ch, 0.28, M.blue(), [0, 0.035 + ch / 2, 0], 0.02))
++  for (const x of [-0.11, 0.11]) for (const z of [-0.1, 0.1]) cart.add(box(0.07, 0.05, 0.05, M.dark(), [x, 0.012, z], 0.008))
++  const py = 0.035 + ch + 0.03
++  cart.add(box(0.07, 0.07, 0.05, M.dark(), [0, py, 0.075], 0.008))
++  cart.add(cyl(0.018, 0.2, M.steel(), [0, py, 0.12], Z))
++  cart.position.y = Y
++  const pole = new THREE.Group()
++  const r = Math.min(0.03, 0.013 * Math.cbrt(p.m / 0.2) + 0.004)
++  const L = 2 * p.l
++  pole.add(cyl(r, L, M.orange(), [0, L / 2, 0]), cyl(0.034, 0.045, M.steel(), [0, 0, 0], Z), mesh(new THREE.SphereGeometry(r * 1.25, 24, 16), M.brass(), [0, L, 0]))
++  pole.position.set(0, py, 0.19)
++  cart.add(pole)
++  const F = new Arrow(M.green())
++  F.g.position.set(0, 0.035 + ch / 2, -0.2)
++  cart.add(F.g)
++  g.add(cart)
++  const mk = marker()
++  mk.rotation.x = Math.PI
++  mk.position.set(0, 0.14, 0.42)
++  g.add(mk)
++  return {
++    cam: [1.4, 1.75, 4.3], look: [0, 0.85, 0],
++    update: (S, _p, ref) => {
++      cart.position.x = S.x[0]
++      pole.rotation.z = -S.x[2]
++      F.set(S.u * 0.05)
++      mk.position.x = ref
++    },
++  }
++}
++
++const motor: Builder = (g, p) => {
++  const Y = 0.42
++  g.add(box(2.1, 0.05, 0.8, M.base(), [0.1, 0.025, 0], 0.015))
++  g.add(cyl(0.26, 0.72, M.blue(), [-0.5, Y, 0], X))
++  for (let i = 0; i < 24; i++) {
++    const a = (i / 24) * 2 * Math.PI
++    if (Math.sin(a) < -0.75) continue
++    const f = box(0.6, 0.03, 0.014, M.blue(), [-0.5, Y + Math.sin(a) * 0.27, Math.cos(a) * 0.27], 0.004)
++    f.rotation.x = -a + Math.PI / 2 + Math.PI / 2
++    g.add(f)
++  }
++  for (const x of [-0.88, -0.12]) g.add(cyl(0.275, 0.05, M.dark(), [x, Y, 0], X))
++  g.add(box(0.5, 0.12, 0.44, M.dark(), [-0.5, 0.11, 0]), box(0.2, 0.1, 0.16, M.dark(), [-0.5, Y + 0.3, 0]))
++  g.add(cyl(0.012, 0.05, M.red(), [-0.55, Y + 0.37, 0]), cyl(0.012, 0.05, M.rubber(), [-0.45, Y + 0.37, 0]))
++  const rot = new THREE.Group()
++  rot.position.y = Y
++  rot.add(cyl(0.03, 1.25, M.steel(), [0.45, 0, 0], X))
++  const R = 0.25 * Math.min(1.35, Math.max(0.7, (p.J / 0.0005) ** 0.2))
++  // 转动惯量盘：开孔与标记使转角清晰可见
++  const sh = new THREE.Shape().absarc(0, 0, R, 0, 2 * Math.PI, false)
++  for (let i = 0; i < 5; i++) {
++    const a = (i / 5) * 2 * Math.PI
++    sh.holes.push(new THREE.Path().absarc(Math.cos(a) * R * 0.6, Math.sin(a) * R * 0.6, R * 0.17, 0, 2 * Math.PI, true))
++  }
++  const disc = mesh(new THREE.ExtrudeGeometry(sh, { depth: 0.07, bevelSize: 0.006, bevelThickness: 0.006, bevelSegments: 2, curveSegments: 64 }), M.steel(), [0.42, 0, 0], [0, Math.PI / 2, 0])
++  rot.add(disc, cyl(0.06, 0.13, M.dark(), [0.455, 0, 0], X), box(0.004, R * 0.3, 0.035, M.red(), [0.502, R * 0.84, 0], 0.001))
++  rot.add(cyl(0.09, 0.06, M.brass(), [0.86, 0, 0], X))
++  g.add(rot)
++  g.add(box(0.09, Y + 0.06, 0.2, M.base(), [1.0, (Y + 0.06) / 2, 0]), cyl(0.07, 0.11, M.dark(), [1.0, Y, 0], X))
++  // 制动块：加负载时压在制动盘上
++  const brake = box(0.07, 0.07, 0.09, M.red(), [0.86, Y + 0.17, 0])
++  g.add(brake, cyl(0.012, 0.3, M.steel(), [0.86, Y + 0.32, 0]), box(0.2, 0.05, 0.12, M.dark(), [0.94, Y + 0.47, 0]), box(0.05, 0.42, 0.08, M.dark(), [1.03, Y + 0.25, 0]))
++  // 转速表
++  const dial = new THREE.Group()
++  dial.position.set(-0.45, 1.18, -0.25)
++  dial.add(cyl(0.3, 0.05, M.dark(), [0, 0, -0.03], Z), cyl(0.275, 0.01, M.white(), [0, 0, 0], Z), cyl(0.02, 0.5, M.dark(), [0, -0.5, -0.05]))
++  const ang = (w: number) => Math.PI / 2 - (w / 300) * (Math.PI * 0.72)
++  for (let w = -300; w <= 300; w += 50) {
++    const a = ang(w)
++    const big = w % 100 === 0
++    const t = mesh(new THREE.BoxGeometry(big ? 0.035 : 0.02, 0.005, 0.002), M.dark(), [Math.cos(a) * 0.245, Math.sin(a) * 0.245, 0.007], [0, 0, a], false)
++    dial.add(t)
++    if (big) {
++      const l = label(String(w).replace('-', '−'), 0.045)
++      l.position.set(Math.cos(a) * 0.19, Math.sin(a) * 0.19, 0.008)
++      dial.add(l)
++    }
++  }
++  const un = label('转速 rad/s', 0.042)
++  un.position.set(0, -0.13, 0.008)
++  dial.add(un)
++  const needle = (m: THREE.Material, L: number, z: number) => {
++    const n = new THREE.Group()
++    n.add(mesh(new THREE.BoxGeometry(L, 0.009, 0.004), m, [L / 2 - 0.03, 0, 0], [0, 0, 0], false))
++    n.position.z = z
++    dial.add(n)
++    return n
++  }
++  const nr = needle(M.green(), 0.2, 0.011)
++  const nw = needle(M.red(), 0.24, 0.016)
++  dial.add(cyl(0.018, 0.02, M.dark(), [0, 0, 0.015], Z))
++  g.add(dial)
++  const clampA = (w: number) => ang(Math.max(-320, Math.min(320, w)))
++  return {
++    cam: [1.9, 1.35, 2.3], look: [0.1, 0.6, 0],
++    update: (S, _p, ref) => {
++      rot.rotation.x = S.angle % (2 * Math.PI)
++      nw.rotation.z = clampA(S.x[1])
++      nr.rotation.z = clampA(ref)
++      brake.position.y = Y + (S.d.f !== 0 ? 0.125 : 0.165)
++    },
++  }
++}
++
++const msd: Builder = (g, p) => {
++  const WALL = -1.75
++  const s = 0.34 * Math.min(1.6, Math.max(0.65, Math.cbrt(p.m)))
++  g.add(box(0.12, 0.8, 0.8, M.base(), [WALL - 0.06, 0.4, 0], 0.015), box(3.6, 0.06, 0.7, M.white(), [0.05, 0.03, 0], 0.012))
++  for (const z of [-0.12, 0.12]) g.add(cyl(0.014, 3.4, M.steel(), [0, 0.085, z], X))
++  const ru = ruler(-1.2, 1.2, 0.4, 0.1, 'm', 0.05)
++  ru.position.set(0, 0.066, 0.27)
++  g.add(ru)
++  const block = new THREE.Group()
++  const by = 0.125
++  block.add(box(s, s, s, M.orange(), [0, by + s / 2, 0], 0.02))
++  for (const x of [-s * 0.3, s * 0.3]) for (const z of [-0.12, 0.12]) block.add(cyl(0.03, 0.03, M.dark(), [x, 0.115, z], Z))
++  const ptr = mesh(new THREE.BoxGeometry(0.008, 0.05, 0.24), M.red(), [0, 0.1, 0.16 + 0.02])
++  block.add(ptr)
++  g.add(block)
++  const ys = by + s * 0.72
++  const yd = by + s * 0.28
++  const spring = new Tube(420, 8, M.steel())
++  g.add(spring.mesh)
++  const turns = 11
++  const wire = 0.007 + 0.006 * Math.min(1.5, Math.sqrt(p.k / 20))
++  const set = (len: number) =>
++    spring.set(
++      (q) => {
++        const e = 0.05
++        const v = Math.min(1, Math.max(0, (q - e) / (1 - 2 * e)))
++        const r = 0.075 * Math.min(1, q / e, (1 - q) / e)
++        const a = v * turns * 2 * Math.PI
++        return [WALL + q * len, ys + Math.sin(a) * r, Math.cos(a) * r]
++      },
++      () => wire,
++    )
++  const B0 = 0.75
++  g.add(cyl(0.05, B0, M.dark(), [WALL + 0.06 + B0 / 2, yd, 0], X), cyl(0.018, 0.08, M.steel(), [WALL + 0.03, yd, 0], X))
++  g.add(cyl(0.054, 0.03, M.brass(), [WALL + 0.06 + B0, yd, 0], X))
++  const rod = cyl(0.016, 1, M.steel(), [0, yd, 0], X)
++  g.add(rod)
++  const F = new Arrow(M.green())
++  F.g.position.set(0, by + s / 2, 0)
++  block.add(F.g)
++  const mk = marker(0.08)
++  mk.rotation.x = Math.PI
++  mk.position.set(0, 0.16, 0.36)
++  g.add(mk)
++  return {
++    cam: [1.3, 1.35, 2.9], look: [-0.15, 0.25, 0],
++    update: (S, _p, ref) => {
++      const x = S.x[0]
++      block.position.x = x
++      const left = x - s / 2
++      set(left - WALL)
++      // 活塞杆：右端固定在质量块上，左端在缸筒内滑动
++      const L = 1.5
++      const from = Math.max(WALL + 0.12, left - L)
++      rod.scale.y = left - from
++      rod.position.x = (left + from) / 2
++      const f = S.u + S.d.f
++      F.set(f * 0.035)
++      F.g.position.x = f >= 0 ? s / 2 : -s / 2
++      mk.visible = S.c.mode === 'pid'
++      mk.position.x = ref
++    },
++  }
++}
++
++const tank: Builder = (g, p) => {
++  const R = Math.sqrt(p.A / Math.PI) * 1.05
++  const B = 0.55
++  g.add(cyl(R + 0.08, 0.05, M.base(), [0, B - 0.025, 0]))
++  for (let i = 0; i < 4; i++) {
++    const a = (i / 4) * 2 * Math.PI + Math.PI / 4
++    g.add(cyl(0.025, B - 0.05, M.dark(), [Math.cos(a) * R * 0.9, (B - 0.05) / 2, Math.sin(a) * R * 0.9]))
++  }
++  const water = cyl(R * 0.985, 1, M.water(), [0, B + 0.5, 0])
++  water.castShadow = false
++  const glass = mesh(new THREE.CylinderGeometry(R, R, TANK_H, 64, 1, true), M.glass(), [0, B + TANK_H / 2, 0], [0, 0, 0], false)
++  glass.renderOrder = 2
++  const ring = (y: number, m: THREE.Material, r = 0.012) => mesh(new THREE.TorusGeometry(R + 0.006, r, 12, 96), m, [0, y, 0], Z)
++  g.add(water, glass, ring(B + TANK_H, M.steel()), ring(B, M.steel(), 0.018))
++  // 液位标尺
++  const st = new THREE.Group()
++  st.add(box(0.07, TANK_H, 0.012, M.white(), [0, TANK_H / 2, 0], 0.003))
++  for (let i = 0; i <= 20; i++) {
++    const big = i % 5 === 0
++    st.add(mesh(new THREE.BoxGeometry(big ? 0.045 : 0.025, 0.005, 0.002), M.dark(), [-0.012, i / 10, 0.0075], [0, 0, 0], false))
++    if (big) {
++      const l = label(i / 10 + ' m', 0.075)
++      l.position.set(0.14, i / 10, 0.01)
++      st.add(l)
++    }
++  }
++  st.position.set(R + 0.06, B, 0.02)
++  g.add(st)
++  const target = ring(B + 1, M.red(), 0.008)
++  g.add(target)
++  // 储水槽、水泵与进水管
++  const px = -R - 0.55
++  g.add(box(2 * R + 2.1, 0.03, 1.1, M.dark(), [0.1, 0.015, 0], 0.01))
++  g.add(cyl(0.12, 0.26, M.blue(), [px, 0.2, 0]), cyl(0.14, 0.04, M.dark(), [px, 0.05, 0]), cyl(0.05, 0.1, M.dark(), [px, 0.38, 0]))
++  const top = B + TANK_H + 0.28
++  const pipe = new THREE.CatmullRomCurve3([[px, 0.4, 0], [px, 1, 0], [px, top - 0.15, 0], [px + 0.13, top, 0], [-0.3, top, 0], [-0.13, top - 0.04, 0], [-0.1, top - 0.16, 0]].map((v) => new THREE.Vector3(...(v as V3))), false, 'catmullrom', 0.1)
++  g.add(mesh(new THREE.TubeGeometry(pipe, 90, 0.035, 20), M.steel()))
++  const stream = cyl(1, 1, M.water(), [-0.1, 0, 0])
++  stream.castShadow = false
++  g.add(stream)
++  // 出水口与旁路阀
++  const ox = R
++  g.add(cyl(0.05, 0.16, M.steel(), [ox + 0.06, B + 0.08, 0], X), cyl(0.05, 0.16, M.steel(), [ox * 0.72 + 0.05, B + 0.08, ox * 0.72 + 0.05], [Math.PI / 2, 0, -Math.PI / 4]))
++  const wheel = mesh(new THREE.TorusGeometry(0.055, 0.012, 10, 32), M.red(), [ox * 0.75 + 0.05, B + 0.2, ox * 0.75 + 0.05], Z)
++  g.add(wheel, cyl(0.01, 0.1, M.steel(), [ox * 0.75 + 0.05, B + 0.15, ox * 0.75 + 0.05]))
++  const wm = M.water()
++  const jets = [new Tube(28, 12, wm), new Tube(28, 12, wm)]
++  jets.forEach((j) => {
++    j.mesh.castShadow = false
++    g.add(j.mesh)
++  })
++  const tray = mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.1, 48, 1, true), M.steel(), [ox + 0.6, 0.08, 0.15])
++  ;(tray.material as THREE.MeshStandardMaterial).side = THREE.DoubleSide
++  g.add(tray)
++  const jet = (j: Tube, x0: number, z0: number, dir: number, v: number, area: number, grav: number) => {
++    j.mesh.visible = v > 0.05 && area > 0
++    if (!j.mesh.visible) return
++    const H = B + 0.03
++    // 按抛体运动计算射流轨迹；初速取托里拆利流速，沿水平方向只取一部分（弯头损失）
++    const vx = v * 0.35
++    const T = Math.sqrt((2 * H) / grav)
++    const r = Math.min(0.045, Math.sqrt(area / Math.PI) * 1.1)
++    j.set(
++      (s) => {
++        const t = s * T
++        return [x0 + Math.cos(dir) * vx * t, B + 0.08 - 0.5 * grav * t * t, z0 + Math.sin(dir) * vx * t]
++      },
++      (s) => r * (1 - 0.3 * s),
++    )
++  }
++  return {
++    cam: [2.2, 2.5, 4.3], look: [0, 1.35, 0], far: 9,
++    update: (S, q, ref) => {
++      const h = Math.max(0.002, S.x[0])
++      water.scale.y = h
++      water.position.y = B + h / 2
++      target.position.y = B + ref
++      const qi = q.Kq * S.u
++      stream.visible = qi > 1e-5
++      const y1 = top - 0.16
++      const y0 = B + h
++      stream.scale.set(Math.min(0.033, 0.16 * Math.sqrt(qi)), y1 - y0, Math.min(0.033, 0.16 * Math.sqrt(qi)))
++      stream.position.y = (y1 + y0) / 2
++      const v = Math.sqrt(2 * q.g * S.x[0])
++      jet(jets[0], ox + 0.14, 0, 0, v, q.a, q.g)
++      jet(jets[1], ox * 0.72 + 0.1, ox * 0.72 + 0.1, Math.PI / 4, v, S.hold, q.g)
++      wheel.rotation.z = S.hold ? Math.PI / 2 : 0
++    },
++  }
++}
++
++const ballbeam: Builder = (g, p) => {
++  const Y = 0.36
++  g.add(box(1.25, 0.03, 0.34, M.base(), [0, 0.015, 0], 0.01))
++  for (const z of [-0.055, 0.055]) g.add(box(0.07, Y, 0.016, M.dark(), [0, Y / 2, z], 0.006))
++  g.add(cyl(0.012, 0.15, M.steel(), [0, Y - 0.02, 0], Z))
++  const beam = new THREE.Group()
++  beam.position.y = Y - 0.02
++  const top = 0.012
++  for (const z of [-0.013, 0.013]) beam.add(cyl(0.005, 2 * BEAM + 0.04, M.steel(), [0, top, z], X))
++  beam.add(box(2 * BEAM + 0.04, 0.014, 0.034, M.blue(), [0, -0.002, 0], 0.004))
++  for (const x of [-BEAM - 0.012, BEAM + 0.012]) beam.add(box(0.016, 0.06, 0.044, M.dark(), [x, 0.022, 0], 0.004))
++  for (let i = -5; i <= 5; i++) {
++    beam.add(mesh(new THREE.BoxGeometry(0.002, i % 5 ? 0.006 : 0.01, 0.001), M.white(), [i / 10, -0.002, 0.0176], [0, 0, 0], false))
++  }
++  const mk = marker(0.03)
++  beam.add(mk)
++  // 球在两根导轨上滚动时的球心高度
++  const cy = top + Math.sqrt(Math.max(1e-6, (p.Rb + 0.005) ** 2 - 0.013 ** 2))
++  const ball = new THREE.Group()
++  const sph = mesh(new THREE.SphereGeometry(p.Rb, 48, 32), mat(0xd9731a, 0.3, 0.25))
++  ball.add(sph, mesh(new THREE.TorusGeometry(p.Rb * 1.002, p.Rb * 0.05, 8, 48), M.white(), [0, 0, 0], [0, Math.PI / 2, 0]))
++  beam.add(ball)
++  g.add(beam)
++  // 舵机、摇臂与连杆
++  const sx = 0.36
++  const sy = 0.1
++  g.add(box(0.12, 0.1, 0.06, M.dark(), [sx, 0.08, 0.06], 0.008), cyl(0.02, 0.03, M.brass(), [sx, sy, 0.1], Z))
++  const arm = new THREE.Group()
++  arm.position.set(sx, sy, 0.115)
++  arm.add(box(0.1, 0.018, 0.008, M.white(), [0.04, 0, 0], 0.004))
++  const link = cyl(0.004, 1, M.steel())
++  g.add(arm, link)
++  const la = 0.08
++  const bx = sx + la
++  return {
++    cam: [0.35, 0.72, 1.25], look: [0, 0.27, 0],
++    update: (S, _q, ref) => {
++      const ph = S.x[2]
++      beam.rotation.z = ph
++      ball.position.set(S.x[0], cy, 0)
++      ball.rotation.z = S.angle
++      mk.position.set(ref, -0.03, 0.02)
++      // 连杆上端随梁运动，摇臂转角由几何关系求出
++      const ty = Y - 0.02 + bx * Math.sin(ph)
++      const tx = bx * Math.cos(ph)
++      const a = Math.asin(Math.max(-0.98, Math.min(0.98, (bx * Math.sin(ph)) / la / 2.6)))
++      arm.rotation.z = a
++      const ax = sx + la * Math.cos(a)
++      const ay = sy + la * Math.sin(a)
++      const len = Math.hypot(tx - ax, ty - ay)
++      link.scale.y = len
++      link.position.set((tx + ax) / 2, (ty + ay) / 2, 0.115 * 0.5 + 0.03)
++      link.rotation.z = -Math.atan2(tx - ax, ty - ay)
++      arm.position.z = link.position.z
++    },
++  }
++}
++
++const BUILD: Record<LabKind, Builder> = { pendulum, motor, msd, tank, ballbeam }
++
++export class Stage {
++  renderer: THREE.WebGLRenderer
++  scene = new THREE.Scene()
++  camera = new THREE.PerspectiveCamera(38, 1, 0.05, 60)
++  controls: OrbitControls
++  private group = new THREE.Group()
++  private up: Updater = () => {}
++  private floor: THREE.Mesh
++  private grid: THREE.GridHelper | null = null
++  private sun: THREE.DirectionalLight
++  private env: THREE.Texture
++  private home: Built | null = null
++  private kind: LabKind | null = null
++
++  constructor(private canvas: HTMLCanvasElement) {
++    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' })
++    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
++    this.renderer.shadowMap.enabled = true
++    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
++    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
++    const pm = new THREE.PMREMGenerator(this.renderer)
++    this.env = pm.fromScene(new RoomEnvironment(), 0.04).texture
++    pm.dispose()
++    this.scene.environment = this.env
++    this.sun = new THREE.DirectionalLight(0xffffff, 2.2)
++    this.sun.position.set(2.5, 5, 3)
++    this.sun.castShadow = true
++    this.sun.shadow.mapSize.set(2048, 2048)
++    this.sun.shadow.bias = -0.0004
++    this.sun.shadow.normalBias = 0.01
++    this.scene.add(this.sun, this.sun.target)
++    this.floor = new THREE.Mesh(new THREE.CircleGeometry(30, 64), new THREE.MeshStandardMaterial({ roughness: 0.95 }))
++    this.floor.rotation.x = -Math.PI / 2
++    this.floor.receiveShadow = true
++    this.scene.add(this.floor, this.group)
++    this.controls = new OrbitControls(this.camera, canvas)
++    this.controls.enableDamping = true
++    this.controls.maxPolarAngle = Math.PI / 2 - 0.02
++  }
++
++  theme(dark: boolean) {
++    const bg = dark ? 0x1b2026 : 0xe8ecf0
++    this.scene.background = new THREE.Color(bg)
++    this.scene.fog = new THREE.Fog(bg, 9, 22)
++    ;(this.floor.material as THREE.MeshStandardMaterial).color.set(dark ? 0x2a3037 : 0xd9dee3)
++    this.scene.environmentIntensity = dark ? 0.45 : 0.75
++    this.sun.intensity = dark ? 1.7 : 2.2
++    this.renderer.toneMappingExposure = dark ? 0.95 : 1
++    if (this.grid) {
++      this.scene.remove(this.grid)
++      this.grid.dispose()
++    }
++    this.grid = new THREE.GridHelper(20, 40, dark ? 0x49525c : 0xb4bcc5, dark ? 0x363d45 : 0xc8ced5)
++    this.grid.position.y = 0.001
++    this.scene.add(this.grid)
++  }
++
++  build(kind: LabKind, p: P) {
++    this.clear()
++    const b = BUILD[kind](this.group, p)
++    this.up = b.update
++    this.home = b
++    const s = kind === 'ballbeam' ? 0.9 : kind === 'tank' ? 2.8 : 2.9
++    const c = this.sun.shadow.camera
++    c.left = c.bottom = -s
++    c.right = c.top = s
++    c.near = 0.5
++    c.far = 14
++    c.updateProjectionMatrix()
++    if (kind !== this.kind) this.view()
++    this.kind = kind
++  }
++
++  /** 恢复默认视角；画面较窄时自动拉远 */
++  view() {
++    if (!this.home) return
++    const look = new THREE.Vector3(...this.home.look)
++    const k = Math.max(1, 1.45 / this.camera.aspect)
++    this.camera.position.set(...this.home.cam).sub(look).multiplyScalar(k).add(look)
++    this.controls.target.copy(look)
++    const d = this.camera.position.distanceTo(look)
++    this.controls.minDistance = d * 0.25
++    this.controls.maxDistance = Math.max(9, d * 1.5)
++    this.controls.update()
++  }
++
++  resize(w: number, h: number) {
++    if (w < 2 || h < 2) return
++    const first = this.camera.aspect === 1
++    this.renderer.setSize(w, h, false)
++    this.camera.aspect = w / h
++    this.camera.updateProjectionMatrix()
++    if (first) this.view()
++  }
++
++  render(s: Sim, p: P, ref: number) {
++    this.up(s, p, ref)
++    this.controls.update()
++    this.renderer.render(this.scene, this.camera)
++  }
++
++  shot(): string {
++    this.renderer.render(this.scene, this.camera)
++    return this.canvas.toDataURL('image/png')
++  }
++
++  private clear() {
++    this.group.traverse((o) => {
++      const m = o as THREE.Mesh
++      if (!m.isMesh) return
++      m.geometry.dispose()
++      const q = m.material as THREE.MeshBasicMaterial
++      q.map?.dispose()
++      q.dispose()
++    })
++    this.group.clear()
++  }
++
++  dispose() {
++    this.clear()
++    this.controls.dispose()
++    this.env.dispose()
++    this.renderer.dispose()
++  }
++}
+diff --git a/frontend/src/main.tsx b/frontend/src/main.tsx
+new file mode 100644
+index 0000000..22ca753
+--- /dev/null
++++ b/frontend/src/main.tsx
+@@ -0,0 +1,5 @@
++import { createRoot } from 'react-dom/client'
++import App from './App'
++import './index.css'
++
++createRoot(document.getElementById('root')!).render(<App />)
+diff --git a/frontend/src/modules/comp.tsx b/frontend/src/modules/comp.tsx
+new file mode 100644
+index 0000000..1b2d143
+--- /dev/null
++++ b/frontend/src/modules/comp.tsx
+@@ -0,0 +1,166 @@
++import { useMemo, useState } from 'react'
++import { CircleCheck, CircleX } from 'lucide-react'
++import { ErrorBox, Frame } from '../components/Frame'
++import { Plot, axis } from '../components/Plot'
++import { Split } from '../components/Split'
++import { Tex } from '../components/Tex'
++import { Button, Check, Field, Notice, Num, Section, Segmented, Select, stText } from '../components/ui'
++import { useCompute } from '../lib/api'
++import { fmt } from '../lib/fmt'
++import { usePalette } from '../lib/theme'
++import type { Project } from '../lib/types'
++import { useProject } from '../store/project'
++import { toast, useUi } from '../store/ui'
++import { ExprInput, SystemCard } from './common'
++
++const useComp = (p: Project) => useCompute('/comp', { system: p.system, spec: p.comp })
++const NAME: Record<string, string> = { lead: '超前校正', lag: '滞后校正', laglead: '滞后-超前校正', manual: '自定义校正器', gain: '仅调整增益' }
++
++export function CompBode({ p, id, gc = true }: { p: Project; id: string; gc?: boolean }) {
++  const c = usePalette()
++  const { data: d } = useComp(p)
++  const [tr, lay] = useMemo(() => {
++    const L: any = {
++      showlegend: true, hovermode: 'x', margin: { l: 62, r: 18, t: 32, b: 44 }, shapes: [], annotations: [],
++      xaxis: axis(c, '角频率 ω (rad/s)', { type: 'log', dtick: 1, minor: { showgrid: true, dtick: 'D1', gridcolor: c.grid, griddash: 'dot' }, zeroline: false, anchor: 'y2' }),
++      yaxis: axis(c, '幅值 (dB)', { domain: [0.47, 1] }), yaxis2: axis(c, '相角 (°)', { domain: [0, 0.43] }),
++    }
++    if (!d) return [[], L]
++    const T: any[] = []
++    const add = (k: string, name: string, col: string, dash?: string) => {
++      const b = d.bode[k]
++      if (!b) return
++      for (const [f, ya, u] of [['mag', 'y', ' dB'], ['phase', 'y2', '°']]) T.push({ x: d.w, y: b[f], yaxis: ya, name, legendgroup: k, showlegend: f === 'mag', mode: 'lines', line: { color: col, width: k === 'after' ? 2.8 : 2, dash }, hovertemplate: `${name}：%{y:.4g}${u}<extra></extra>` })
++    }
++    add('before', '校正前', c.s[0], d.feasible ? 'dash' : undefined)
++    if (gc) add('comp', '校正装置 Gc', c.s[2], 'dot')
++    add('after', '校正后', c.s[1])
++    L.shapes.push({ type: 'line', xref: 'paper', x0: 0, x1: 1, yref: 'y2', y0: -180, y1: -180, line: { color: c.bad, width: 1, dash: 'dash' } })
++    for (const [k, col] of [['before', c.s[0]], ['after', c.s[1]]] as const) {
++      const m = d[k]
++      if (!m?.wc) continue
++      L.shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: m.wc, x1: m.wc, y0: 0, y1: 1, line: { color: col, width: 1, dash: 'dot' } })
++      L.annotations.push({ x: Math.log10(m.wc), y: k === 'after' ? 0.44 : 0, xref: 'x', yref: 'paper', yanchor: 'bottom', xanchor: 'left', xshift: 4, text: `${k === 'after' ? '校正后' : '校正前'} ωc=${fmt(m.wc, 3)}，γ=${fmt(m.pm, 3)}°`, showarrow: false, font: { size: 11, color: c.ink2 }, bgcolor: c.bg })
++    }
++    return [T, L]
++  }, [d, c, gc])
++  return <Plot id={id} title="校正前后伯德图" data={tr} layout={lay} rev={(d?.g0 ?? '') + (d?.gc ?? '')} />
++}
++
++export function CompStep({ p, id }: { p: Project; id: string }) {
++  const c = usePalette()
++  const { data: d } = useComp(p)
++  const [tr, lay] = useMemo(() => {
++    const L: any = { showlegend: true, hovermode: 'x', xaxis: axis(c, '时间 t (s)'), yaxis: axis(c, '单位阶跃响应') }
++    if (!d) return [[], L]
++    const T: any[] = []
++    for (const [k, n, col] of [['before', '校正前', c.s[0]], ['after', '校正后', c.s[1]]] as const) if (d.step[k]) T.push({ x: d.step[k].t, y: d.step[k].y, name: n, mode: 'lines', line: { color: col, width: k === 'after' ? 2.8 : 2, dash: k === 'before' && d.feasible ? 'dash' : undefined }, hovertemplate: `${n}：%{y:.4g}<extra></extra>` })
++    const ok = [d.after, d.before].find((m: any) => m?.state.state === 'stable')
++    if (ok) {
++      L.xaxis.range = [0, ok.T]
++      if (d.before.state.state !== 'stable') L.yaxis.range = [-0.5, 2.5]
++    }
++    L.shapes = [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1, y1: 1, line: { color: c.muted, width: 1, dash: 'dash' } }]
++    return [T, L]
++  }, [d, c])
++  return <Plot id={id} title="校正前后阶跃响应" data={tr} layout={lay} rev={(d?.g0 ?? '') + (d?.gc ?? '')} />
++}
++
++/** 教学模式中的组合图 */
++export const CompFigure = ({ p, id }: { p: Project; id: string }) => <Split dir="y" init={0.62} a={<CompBode p={p} id={id} />} b={<CompStep p={p} id={id + '-step'} />} />
++
++export default function CompModule() {
++  const p = useProject((s) => s.p)
++  const up = useProject((s) => s.up)
++  const go = useUi((s) => s.go)
++  const { data: d, error } = useComp(p)
++  const [gc, setGc] = useState(true)
++  const q = p.comp
++  const so = (x: any, key?: string) => up({ comp: x }, key)
++  const apply = () => {
++    const s = p.system
++    if (!d?.gcExpr) return
++    const base = s.mode === 'expr' ? s.expr : s.mode === 'coeff' ? null : null
++    if (!base) return toast('error', '请先在传递函数编辑器中切换到表达式模式')
++    up({ system: { expr: `${d.gcExpr}*(${base})` } })
++    toast('ok', '已将校正装置并入开环传递函数，可用撤销恢复')
++    go('time')
++  }
++  const row = (n: string, k: string, u: string) => (
++    <tr key={k} className="border-t border-line/60">
++      <td className="py-1 text-ink2">{n}</td>
++      <td className="num py-1 text-right">{d.before[k] == null ? '—' : fmt(d.before[k]) + u}</td>
++      <td className="num py-1 text-right font-medium">{!d.after ? '—' : d.after[k] == null ? '—' : fmt(d.after[k]) + u}</td>
++    </tr>
++  )
++  return (
++    <Frame
++      module="comp"
++      title="串联校正设计"
++      toolbar={<Segmented label="校正方式" value={q.method} onChange={(method) => so({ method })} options={[{ v: 'auto', t: '自动选择' }, { v: 'lead', t: '超前' }, { v: 'lag', t: '滞后' }, { v: 'laglead', t: '滞后-超前' }, { v: 'manual', t: '自定义' }]} />}
++      main={
++        <div className="relative h-full">
++          <ErrorBox error={error} />
++          <Split dir="x" init={0.56} a={<CompBode p={p} id="comp-bode" gc={gc} />} b={<CompStep p={p} id="comp-step" />} />
++        </div>
++      }
++      panel={
++        <>
++          <SystemCard plant />
++          <Section title={q.method === 'manual' ? '校正器与验算指标' : '设计指标'}>
++            {q.method === 'manual' && (
++              <>
++                <Tex tex="G_c(s)" />
++                <ExprInput label="校正器 Gc(s)" value={q.gc} onCommit={(v) => so({ gc: v })} />
++              </>
++            )}
++            <Field label="相位裕度 γ ≥"><Num value={q.pm} min={1} max={89} onChange={(v) => v && so({ pm: v })} unit="°" /></Field>
++            <Field label="截止频率 ωc ≥"><Num value={q.wc} allowEmpty placeholder="不限" min={0} onChange={(v) => so({ wc: v || null })} unit="rad/s" width="7rem" /></Field>
++            <Field label="幅值裕度 ≥"><Num value={q.gm_db} allowEmpty placeholder="不限" onChange={(v) => so({ gm_db: v })} unit="dB" width="7rem" /></Field>
++            <Field label="稳态要求">
++              <Select label="稳态要求类型" value={q.error_kind} onChange={(v) => so({ error_kind: v, error_value: v === 'none' ? null : v.startsWith('ess') ? 0.1 : 10 })} options={[{ v: 'none', t: '不要求' }, { v: 'ess_step', t: '阶跃误差 ≤' }, { v: 'ess_ramp', t: '斜坡误差 ≤' }, { v: 'Kp', t: 'Kp ≥' }, { v: 'Kv', t: 'Kv ≥' }, { v: 'Ka', t: 'Ka ≥' }]} />
++            </Field>
++            {q.error_kind !== 'none' && <Field label="指标数值"><Num value={q.error_value} min={0} onChange={(v) => v && so({ error_value: v })} /></Field>}
++          </Section>
++          <Section title="设计结果">
++            {d && !d.feasible && <Notice tone="bad"><strong>指标无法满足。</strong>{d.reason}</Notice>}
++            {d?.feasible && (
++              <>
++                <div className="text-sm">{NAME[d.method]}</div>
++                <Tex block tex={`G_c(s)=${d.gc}`} />
++                {d.checks.map((x: any) => (
++                  <div key={x.name} className="flex items-center gap-2 text-sm">
++                    {x.ok ? <CircleCheck size={15} className="shrink-0 text-good" /> : <CircleX size={15} className="shrink-0 text-bad" />}
++                    <span className="flex-1">{x.name}<span className="ml-1 text-xs text-ink3">要求 {x.target}</span></span>
++                    <span className="num font-medium">{typeof x.value === 'string' && !x.value.includes('inf') ? x.value : `${fmt(x.value)}${x.unit ? ' ' + x.unit : ''}`}</span>
++                  </div>
++                ))}
++                {d.checks.some((x: any) => !x.ok) && <Notice tone="warn">验算有指标未达到，请调整指标或换用其他校正方式。</Notice>}
++                <Button onClick={apply}>将 Gc(s) 并入系统并查看时域响应</Button>
++              </>
++            )}
++            <p className="text-xs text-ink3">完整设计过程见下方“公式推导与计算过程”，或切换到教学解题模式。</p>
++          </Section>
++          <Section title="校正前后性能对比">
++            {d && (
++              <table className="w-full text-sm">
++                <thead><tr className="text-xs text-ink3"><th className="text-left font-normal">指标</th><th className="text-right font-normal">校正前</th><th className="text-right font-normal">校正后</th></tr></thead>
++                <tbody>
++                  <tr className="border-t border-line/60"><td className="py-1 text-ink2">闭环稳定性</td><td className="text-right">{stText(d.before.state.state)}</td><td className="text-right font-medium">{d.after ? stText(d.after.state.state) : '—'}</td></tr>
++                  {row('截止频率 ωc', 'wc', '')}
++                  {row('相位裕度 γ', 'pm', '°')}
++                  {row('幅值裕度 (dB)', 'gm_db', '')}
++                  {row('超调量 σ%', 'overshoot', '%')}
++                  {row('上升时间 (s)', 'rise', '')}
++                  {row('调节时间 (s)', 'settling', '')}
++                  {row('稳态输出', 'steady', '')}
++                </tbody>
++              </table>
++            )}
++            <Check on={gc} onChange={setGc}>图中显示校正装置曲线</Check>
++          </Section>
++        </>
++      }
++    />
++  )
++}
+diff --git a/frontend/src/modules/examples.tsx b/frontend/src/modules/examples.tsx
+new file mode 100644
+index 0000000..5eea968
+--- /dev/null
++++ b/frontend/src/modules/examples.tsx
+@@ -0,0 +1,131 @@
++import { FolderInput, Search } from 'lucide-react'
++import { Suspense, useEffect, useMemo, useState } from 'react'
++import { StepSolution } from '../components/Solution'
++import { Split } from '../components/Split'
++import { Rich } from '../components/Tex'
++import { Badge, Button, Notice, Segmented, Select, cx } from '../components/ui'
++import { api } from '../lib/api'
++import { useMobile } from '../lib/theme'
++import type { Example, Solution } from '../lib/types'
++import { DEFAULT, merge, useProject } from '../store/project'
++import { toast, useUi } from '../store/ui'
++import { FIGURES } from './figures'
++
++export function openExample(e: Example) {
++  useProject.getState().load(e.state, { name: `例题 ${e.id} ${e.title}`, exampleId: e.id })
++  toast('ok', `已载入例题 ${e.id}，按 Ctrl+Z 可恢复之前的内容`)
++}
++
++export default function ExamplesModule() {
++  const [list, setList] = useState<Example[]>([])
++  const [err, setErr] = useState('')
++  const [q, setQ] = useState('')
++  const [cat, setCat] = useState('全部')
++  const [lv, setLv] = useState('全部')
++  const cur = useProject((s) => s.exampleId)
++  const [id, setId] = useState(cur ?? 1)
++  const [sol, setSol] = useState<Solution | null>(null)
++  const [solErr, setSolErr] = useState('')
++  const [fig, setFig] = useState(0)
++  const ui = useUi()
++  const mobile = useMobile()
++  const [detail, setDetail] = useState(false)
++  useEffect(() => void api<Example[]>('/examples').then(setList, (e) => setErr(e.message)), [])
++  useEffect(() => {
++    setSol(null)
++    setSolErr('')
++    setFig(0)
++    let on = true
++    api<Solution>(`/examples/${id}/solution`).then((d) => on && setSol(d), (e) => on && setSolErr(e.message))
++    return () => {
++      on = false
++    }
++  }, [id])
++  const cats = useMemo(() => ['全部', ...new Set(list.map((e) => e.category))], [list])
++  const lvs = useMemo(() => ['全部', ...new Set(list.map((e) => e.level))], [list])
++  const show = list.filter((e) => (cat === '全部' || e.category === cat) && (lv === '全部' || e.level === lv) && (!q || (e.title + e.statement + e.category).includes(q.trim())))
++  const ex = list.find((e) => e.id === id)
++  const base = useMemo(() => ex && merge(DEFAULT, ex.state), [ex])
++  const F = sol?.figures[Math.min(fig, sol.figures.length - 1)]
++  const C = F && FIGURES[F.module]
++  const go = (mode: 'sim' | 'teach') => {
++    if (!ex) return
++    openExample(ex)
++    ui.set({ mode })
++    ui.go(ex.module)
++  }
++  const listEl = (
++    <div className="flex h-full min-h-0 flex-col bg-panel">
++      <div className="space-y-2 border-b border-line p-3">
++        <label className="flex h-8 items-center gap-2 rounded-md border border-line2 px-2 focus-within:border-accent">
++          <Search size={15} className="text-ink3" />
++          <input aria-label="搜索例题" placeholder="搜索题目或关键词" value={q} onChange={(e) => setQ(e.target.value)} className="min-w-0 flex-1 bg-transparent text-sm outline-none" />
++        </label>
++        <div className="flex gap-2">
++          <Select className="flex-1" label="分类" value={cat} onChange={setCat} options={cats.map((v) => ({ v, t: v === '全部' ? '全部分类' : v }))} />
++          <Select className="flex-1" label="难度" value={lv} onChange={setLv} options={lvs.map((v) => ({ v, t: v === '全部' ? '全部难度' : v }))} />
++        </div>
++        <div className="text-xs text-ink3">共 {show.length} 道例题</div>
++      </div>
++      {err && <Notice tone="bad">{err}</Notice>}
++      <ul className="min-h-0 flex-1 overflow-auto">
++        {show.map((e) => (
++          <li key={e.id}>
++            <button type="button" onClick={() => { setId(e.id); setDetail(true) }} aria-current={e.id === id} className={cx('flex w-full items-baseline gap-2 border-b border-line/60 px-3 py-2 text-left', e.id === id ? 'bg-accent-soft' : 'hover:bg-hover')}>
++              <span className="num w-5 shrink-0 text-right text-sm text-ink3">{e.id}</span>
++              <span className="min-w-0 flex-1">
++                <span className={cx('block text-base', e.id === id && 'font-semibold text-accent')}>{e.title}</span>
++                <span className="text-xs text-ink3">{e.category}，{e.level}</span>
++              </span>
++            </button>
++          </li>
++        ))}
++        {!show.length && !err && <li className="p-6 text-center text-sm text-ink3">没有符合条件的例题，请更换关键词或分类。</li>}
++      </ul>
++    </div>
++  )
++  const head = ex && (
++    <div className="border-b border-line bg-panel px-4 py-2.5">
++      <div className="flex flex-wrap items-center gap-2">
++        <h1 className="text-lg font-semibold">例题 {ex.id}　{ex.title}</h1>
++        <Badge tone="none">{ex.level}</Badge>
++        <span className="flex-1" />
++        <Button kind="primary" onClick={() => go('sim')}><FolderInput size={14} />载入并仿真</Button>
++        <Button onClick={() => go('teach')}>在教学模式中打开</Button>
++      </div>
++      <p className="mt-1.5 text-base leading-relaxed text-ink2"><Rich text={ex.statement} /></p>
++    </div>
++  )
++  const body = ex && (
++    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
++      {mobile && <button type="button" onClick={() => setDetail(false)} className="h-9 border-b border-line bg-panel px-3 text-left text-sm text-accent">返回例题列表</button>}
++      {head}
++      <div className="min-h-0 flex-1">
++        <Split
++          dir="x"
++          init={0.52}
++          a={<StepSolution sol={sol} error={solErr} />}
++          b={
++            <div className="flex h-full min-h-0 flex-col bg-panel">
++              <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-1">
++                <span className="text-sm font-semibold">对应图像</span>
++                {sol && sol.figures.length > 1 && <Segmented value={fig} onChange={setFig} options={sol.figures.map((_, i) => ({ v: i, t: `图 ${i + 1}` }))} />}
++                <span className="truncate text-xs text-ink3">{F?.caption}</span>
++              </div>
++              <div className="min-h-0 flex-1">
++                <Suspense fallback={null}>{C && base && <C key={`${id}-${fig}`} p={merge(base, F.patch ?? {})} id={'ex-' + F.module} />}</Suspense>
++              </div>
++            </div>
++          }
++        />
++      </div>
++    </div>
++  )
++  if (mobile) return <div className="h-full min-w-0 flex-1">{detail ? body : listEl}</div>
++  return (
++    <div className="flex h-full min-w-0 flex-1">
++      <div className="w-72 shrink-0 border-r border-line">{listEl}</div>
++      {body}
++    </div>
++  )
++}
+diff --git a/frontend/src/modules/figures.tsx b/frontend/src/modules/figures.tsx
+new file mode 100644
+index 0000000..2864b87
+--- /dev/null
++++ b/frontend/src/modules/figures.tsx
+@@ -0,0 +1,25 @@
++import { lazy, type ComponentType } from 'react'
++import type { ModuleId, Project } from '../lib/types'
++import { effective } from '../store/project'
++import { BodeChart } from './bode'
++import { CompFigure } from './comp'
++import { NyquistChart } from './nyquist'
++import { PidChart } from './pid'
++import { LocusChart } from './rlocus'
++import { RootChart } from './routh'
++import { PzChart } from './tf'
++import { TimeChart } from './time'
++
++type Fig = ComponentType<{ p: Project; id: string }>
++/** 教学解答中引用的图：与仿真模式使用同一套组件与数据 */
++export const FIGURES: Partial<Record<ModuleId, Fig>> = {
++  tf: PzChart as Fig,
++  time: ({ p, id }) => <TimeChart p={effective(p, 'time')} id={id} />,
++  rlocus: LocusChart as Fig,
++  bode: BodeChart as Fig,
++  nyquist: NyquistChart as Fig,
++  routh: RootChart,
++  pid: PidChart,
++  comp: CompFigure,
++  lab: lazy(() => import('./lab').then((m) => ({ default: m.LabView as Fig }))),
++}
+diff --git a/frontend/src/modules/help.tsx b/frontend/src/modules/help.tsx
+new file mode 100644
+index 0000000..9fa148e
+--- /dev/null
++++ b/frontend/src/modules/help.tsx
+@@ -0,0 +1,99 @@
++import { useState, type ReactNode } from 'react'
++import { Rich } from '../components/Tex'
++import { cx } from '../components/ui'
++import { KEYS } from '../shell/keys'
++
++const P = ({ children }: { children: string }) => <p className="my-2"><Rich text={children} /></p>
++const L = ({ items }: { items: string[] }) => <ul className="my-2 list-disc space-y-1 pl-5">{items.map((x) => <li key={x}><Rich text={x} /></li>)}</ul>
++const T = ({ head, rows }: { head: string[]; rows: string[][] }) => (
++  <div className="my-3 overflow-x-auto">
++    <table className="w-full border-collapse text-left">
++      <thead><tr>{head.map((h) => <th key={h} className="border-b border-line2 py-1.5 pr-4 font-semibold">{h}</th>)}</tr></thead>
++      <tbody>{rows.map((r) => <tr key={r.join()} className="border-b border-line">{r.map((c, i) => <td key={i} className="py-1.5 pr-4 align-top">{i === 0 && head[0] === '写法' ? <code className="font-[Consolas,Menlo,monospace]">{c}</code> : <Rich text={c} />}</td>)}</tr>)}</tbody>
++    </table>
++  </div>
++)
++
++const DOCS: [string, ReactNode][] = [
++  ['快速上手', <>
++    <L items={[
++      '在左侧选择“传递函数”，输入开环传递函数，例如 K/[s(s+30)]。表达式中的 K 会自动变成右侧的滑块。',
++      '切换到“时域分析”“根轨迹”“伯德图”等模块，同一个系统会自动带过去，无需重复输入。',
++      '拖动参数滑块，曲线、指标和稳定性会实时更新。',
++      '点击标题右侧的“教学解题”，查看当前问题的完整中文解题过程，用“下一步”逐行展开。',
++      '在“例题库”中选择题目，点击“载入并仿真”可直接得到配置好的系统。',
++    ]} />
++    <P>{String.raw`每个模块都有两种工作方式。**工程仿真**以图形和指标为主，适合调参。**教学解题**按“已知条件、公式、推导、代入、结果、易错点”的顺序书写，适合备考和写报告。`}</P>
++  </>],
++  ['传递函数的写法', <>
++    <T head={['写法', '含义']} rows={[
++      ['K/[s(s+30)]', '允许省略乘号，允许使用圆括号、方括号和花括号'],
++      ['10(s+2)/(s^2+2s+5)', '^ 表示乘方，也可以写成 **'],
++      ['wn^2/(s^2+2*zeta*wn*s+wn^2)', 'wn 显示为 $\\omega_n$，zeta 显示为 $\\zeta$'],
++      ['K/((T1*s+1)(T2*s+1))', '参数名可以带数字下标，每个参数都会生成滑块'],
++      ['0.5/(s(0.1s+1))', '支持小数和科学计数法，例如 1e-3'],
++    ]} />
++    <P>{String.raw`注意运算顺序。K/s(s+30) 会按从左到右理解为 $\frac{K}{s}(s+30)$，软件会给出提示。分母有多个因子时请加一层括号。`}</P>
++    <P>{String.raw`系数方式按降幂填写，用逗号或空格分隔，例如 1, 30, 0 表示 $s^2+30s$。零极点方式可填写复数，例如 -1+2j, -1-2j。复数必须成对出现。`}</P>
++    <P>{String.raw`H(s) 为反馈通道传递函数，填 1 表示单位负反馈。表达式只由软件自带的解析器处理，不会作为程序代码执行。`}</P>
++  </>],
++  ['时域分析', <>
++    <P>{String.raw`支持单位阶跃、脉冲、斜坡、抛物线、正弦和自定义输入。自定义输入以 t 为变量，可使用 u(t) 表示单位阶跃函数，例如 u(t)-u(t-2)。`}</P>
++    <P>{String.raw`性能指标分为两列。**理论公式**只在公式适用时给出：$\sigma\%$、$t_p$ 公式只适用于欠阻尼的典型二阶系统。**数值仿真**由精确响应曲线直接求得，对任何稳定系统都有效。`}</P>
++    <P>{String.raw`例如 $G(s)=\frac{100}{s(s+30)}$ 的 $\zeta=1.5$，属于过阻尼系统。软件显示超调量为 0，不会套用 $3/(\zeta\omega_n)$。`}</P>
++    <P>{String.raw`调节时间的近似公式（$\pm2\%$ 取 $4/(\zeta\omega_n)$，$\pm5\%$ 取 $3/(\zeta\omega_n)$）来自包络线，与数值结果会有差别，这是正常现象。`}</P>
++  </>],
++  ['根轨迹', <>
++    <L items={['在图上单击轨迹，可反求该点对应的增益，并同步更新阶跃响应。', '拖动增益滑块，闭环极点沿轨迹移动。', '点击“分步绘制”，按教材的七条规则依次画出根轨迹。', '系统含多个参数时，可在面板中选择以哪个参数为变量，软件会自动构造等效开环传递函数。']} />
++  </>],
++  ['伯德图与奈奎斯特图', <>
++    <P>{String.raw`伯德图同时给出精确曲线和渐近线。勾选“典型环节”可单独查看比例、积分、惯性、振荡等环节的贡献，“分步叠加绘图”会逐个环节相加。`}</P>
++    <P>{String.raw`相角采用连续曲线，不会在 $\pm180°$ 处跳变，便于读取相位裕度。`}</P>
++    <P>{String.raw`奈奎斯特图中，开环在原点或虚轴上有极点时，软件会自动补画无穷大圆弧，再计算包围圈数。“压缩全貌”把无穷远映射到单位圆上，可以一眼看清包围关系。`}</P>
++  </>],
++  ['劳斯判据', <>
++    <P>{String.raw`输入特征多项式即可生成劳斯表，系数中可以含参数。点击表中任意元素，会显示该元素的计算公式。首列为零时用 $\varepsilon$ 代替，整行为零时用辅助方程求导，两种特殊情况都会自动处理。`}</P>
++    <P>{String.raw`保留一个参数符号时给出稳定范围，保留两个参数符号时画出稳定域。`}</P>
++  </>],
++  ['PID 控制器', <>
++    <P>{String.raw`微分环节带一阶滤波：$K_d\frac{Ns}{s+N}$。纯微分在物理上不可实现，也会放大噪声。`}</P>
++    <P>{String.raw`打开“执行器饱和”后，可比较不处理、反算法、条件积分三种抗积分饱和方式。测量噪声由固定编号的序列产生，同一编号每次相同，因此不同参数之间的对比是公平的。`}</P>
++    <P>{String.raw`“临界比例度法”按齐格勒-尼科尔斯公式整定，对象必须存在临界增益。“ITAE 寻优”以误差积分指标数值搜索，适用于大多数能被稳定的对象。`}</P>
++  </>],
++  ['串联校正', <>
++    <P>{String.raw`填写相位裕度、截止频率、幅值裕度和稳态误差要求，选择超前、滞后或滞后-超前。软件按教材的频率法步骤设计，并重新计算校正后的全部指标。`}</P>
++    <P>{String.raw`指标不能满足时，会说明是哪一步出了问题以及可以怎样调整，不会给出不合格的“结果”。`}</P>
++  </>],
++  ['3D 物理实验室', <>
++    <P>{String.raw`五个实验都在实时求解非线性微分方程，步长 0.5 ms，动画只读取计算出的状态。鼠标左键旋转，滚轮缩放，右键平移。触屏上单指旋转，双指缩放。`}</P>
++    <L items={['倒立摆的控制力限制在 ±40 N，导轨长度有限。推力过大时会倒下，这是真实的物理结果。', '水箱过程较慢，默认以 10 倍速度运行。', '把弹簧实验的激励频率设为固有频率，可以观察共振。', '修改物理参数后，原来的 LQR 增益不会自动改变。可以点击“重新设计”，或勾选自动设计。']} />
++  </>],
++  ['保存、导出与报告', <>
++    <L items={['所有修改都会自动保存，下次打开时恢复到上次的状态。', '“保存”把项目存入本机数据库，“导出项目文件”生成可以发给他人的 JSON 文件。', '“历史版本”每隔几分钟留存一份，误操作后可以找回。', '图像可导出为 PNG、SVG、PDF，曲线数据可导出为 CSV，用 Excel 直接打开。', '“实验报告”可生成 Word 文档，公式是 Word 原生公式，可以继续编辑。也可以打印或另存为 PDF。']} />
++    <P>{String.raw`数据保存在软件目录下的 data 文件夹。备份或换电脑时，复制这个文件夹即可。`}</P>
++  </>],
++  ['快捷键', <T head={['按键', '功能']} rows={KEYS.map(([a, b]) => [a, b])} />],
++  ['常见问题', <>
++    <P>{String.raw`**提示“无法连接计算服务”。** 启动窗口被关闭了，请重新双击“启动 ControlLab.bat”。`}</P>
++    <P>{String.raw`**理论值与仿真值不同。** 调节时间公式是包络线近似；高阶系统或带零点的系统不满足二阶公式的条件。以数值仿真为准。`}</P>
++    <P>{String.raw`**三维画面空白。** 请在浏览器设置中打开硬件加速，或更新显卡驱动。物理仿真和曲线不受影响。`}</P>
++    <P>{String.raw`**图形看不清。** 在“设置”中调整界面缩放，或使用演示模式。`}</P>
++  </>],
++]
++
++export default function HelpModule() {
++  const [i, setI] = useState(0)
++  return (
++    <div className="flex h-full min-w-0 flex-1 flex-col bg-panel sm:flex-row">
++      <nav aria-label="帮助目录" className="flex shrink-0 gap-1 overflow-x-auto border-b border-line p-2 sm:w-52 sm:flex-col sm:border-r sm:border-b-0">
++        {DOCS.map(([t], k) => <button key={t} type="button" onClick={() => setI(k)} aria-current={k === i} className={cx('h-8 shrink-0 rounded-md px-3 text-left text-base whitespace-nowrap', k === i ? 'bg-accent-soft font-medium text-accent' : 'text-ink2 hover:bg-hover')}>{t}</button>)}
++      </nav>
++      <article className="min-h-0 min-w-0 flex-1 overflow-auto px-5 py-5 sm:px-10">
++        <div className="max-w-[46rem] text-md leading-relaxed">
++          <h1 className="mb-3 text-xl font-semibold">{DOCS[i][0]}</h1>
++          {DOCS[i][1]}
++        </div>
++      </article>
++    </div>
++  )
++}
+diff --git a/frontend/src/modules/lab.tsx b/frontend/src/modules/lab.tsx
+new file mode 100644
+index 0000000..3e58021
+--- /dev/null
++++ b/frontend/src/modules/lab.tsx
+@@ -0,0 +1,307 @@
++import { Camera, Pause, Play, RotateCcw, SkipForward, View } from 'lucide-react'
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
++import { Frame } from '../components/Frame'
++import { Plot, axis } from '../components/Plot'
++import { Split } from '../components/Split'
++import { Button, Check, Field, IconBtn, Metric, Notice, Num, Section, Segmented, Select, Slider } from '../components/ui'
++import { DT, LAB, Sim, defaults, type P } from '../lab/engine'
++import { Stage } from '../lab/scenes'
++import { api } from '../lib/api'
++import { download, safeName } from '../lib/export'
++import { fmt } from '../lib/fmt'
++import { useDark, usePalette } from '../lib/theme'
++import type { LabCtrl, LabKind, Project } from '../lib/types'
++import { useProject } from '../store/project'
++import { toast } from '../store/ui'
++
++const KINDS = (Object.keys(LAB) as LabKind[]).map((v) => ({ v, t: LAB[v].title }))
++const EMPTY: P = {}
++export const labParams = (p: Project, k: LabKind): P => ({ ...defaults(k), ...p.lab.params[k] })
++const refOf = (p: Project, k: LabKind) => p.lab.ref[k] ?? LAB[k].ref.def
++
++/** 由仿真记录绘制与动画同步的曲线 */
++function useCurves(sim: Sim | null, tick: number, win: number) {
++  const c = usePalette()
++  return useMemo(() => {
++    if (!sim) return [[], {}] as [any[], any]
++    const m = LAB[sim.kind]
++    const h = sim.hist
++    const T1 = Math.max(win, h.t.at(-1)!)
++    const T0 = T1 - win
++    let a = 0
++    if (T0 > h.t[0]) {
++      let lo = 0
++      let hi = h.t.length - 1
++      while (lo < hi) {
++        const q = (lo + hi) >> 1
++        if (h.t[q] < T0) lo = q + 1
++        else hi = q
++      }
++      a = Math.max(0, lo - 1)
++    }
++    const st = Math.max(1, Math.ceil((h.t.length - a) / 1500))
++    const pick = <T,>(v: T[]) => {
++      const o: T[] = []
++      for (let i = a; i < v.length; i += st) o.push(v[i])
++      if ((v.length - 1 - a) % st) o.push(v.at(-1)!)
++      return o
++    }
++    const t = pick(h.t)
++    const X = pick(h.x)
++    const n = m.plots.length + 1
++    const gap = 0.07
++    const H = (1 - gap * (n - 1)) / n
++    const L: any = { showlegend: false, hovermode: 'x', margin: { l: 58, r: 14, t: 12, b: 40 }, xaxis: axis(c, '时间 t (s)', { range: [T0, T1], anchor: `y${n}` }), shapes: [], annotations: [] }
++    const D: any[] = []
++    m.plots.forEach((q, i) => {
++      const y = i ? `y${i + 1}` : 'y'
++      const k = m.states[q.i].show ?? 1
++      L['yaxis' + (i ? i + 1 : '')] = axis(c, q.label, { domain: [1 - (i + 1) * H - i * gap, 1 - i * (H + gap)] })
++      if (q.ref && !(sim.kind === 'msd' && sim.c.mode === 'force')) D.push({ x: t, y: pick(h.r), yaxis: y, name: '目标值', mode: 'lines', line: { color: c.muted, width: 1.5, dash: 'dash' }, hovertemplate: '目标 %{y:.4g}<extra></extra>' })
++      D.push({ x: t, y: X.map((v) => v[q.i] * k), yaxis: y, name: m.states[q.i].name, mode: 'lines', line: { color: c.s[i], width: 2.2 }, hovertemplate: `${m.states[q.i].name} %{y:.4g} ${m.states[q.i].unit}<extra></extra>` })
++    })
++    L['yaxis' + n] = axis(c, `${m.u.name} (${m.u.unit})`, { domain: [0, H] })
++    D.push({ x: t, y: pick(h.u), yaxis: 'y' + n, name: m.u.name, mode: 'lines', line: { color: c.s[2], width: 1.8 }, hovertemplate: `${m.u.name} %{y:.4g} ${m.u.unit}<extra></extra>` })
++    return [D, L] as [any[], any]
++    // tick 表示记录已更新
++    // eslint-disable-next-line
++  }, [sim, tick, c, win])
++}
++
++/** 三维画面 + 同步曲线。teach 为教学页中的精简版 */
++export function LabView({ p, id, api: out }: { p: Project; id: string; api?: (a: { sim: Sim; reset: () => void }) => void }) {
++  const kind = p.lab.kind
++  const prm = useMemo(() => labParams(p, kind), [p, kind])
++  const canvas = useRef<HTMLCanvasElement>(null)
++  const stage = useRef<Stage | null>(null)
++  const [err, setErr] = useState('')
++  const [run, setRun] = useState(true)
++  const [speed, setSpeed] = useState(1)
++  const [win, setWin] = useState(0)
++  const [tick, setTick] = useState(0)
++  const [ver, setVer] = useState(0)
++  const dark = useDark()
++  const meta = LAB[kind]
++  const x0 = meta.states.map(() => 0)
++  for (const q of meta.init) x0[q.i] = (p.lab.ref[`${kind}_i${q.i}`] ?? q.def) / (q.show ?? 1)
++  const x0key = x0.join()
++  const x0r = useRef(x0)
++  x0r.current = x0
++  const live = useRef({ p, prm, run, speed })
++  live.current = { p, prm, run, speed }
++  const sim = useMemo(() => new Sim(kind, live.current.prm, live.current.p.lab.ctrl[kind], live.current.p.lab.ref, x0r.current), [kind, ver, x0key]) // eslint-disable-line
++  // 参数、控制器、目标值实时生效
++  sim.p = prm
++  sim.c = p.lab.ctrl[kind]
++  sim.ref = p.lab.ref
++  const simr = useRef(sim)
++  simr.current = sim
++  const reset = useCallback(() => {
++    setVer((v) => v + 1)
++    setTick((v) => v + 1)
++  }, [])
++  useEffect(() => out?.({ sim, reset }), [sim, reset, out])
++
++  useEffect(() => {
++    let S: Stage
++    try {
++      S = new Stage(canvas.current!)
++    } catch {
++      setErr('当前浏览器没有启用 WebGL，无法显示三维画面。物理仿真与曲线不受影响。')
++      return
++    }
++    stage.current = S
++    const box = canvas.current!.parentElement!
++    const ro = new ResizeObserver(() => S.resize(box.clientWidth, box.clientHeight))
++    ro.observe(box)
++    S.resize(box.clientWidth, box.clientHeight)
++    return () => {
++      ro.disconnect()
++      S.dispose()
++      stage.current = null
++    }
++  }, [])
++  useEffect(() => stage.current?.theme(dark), [dark])
++  const geo = JSON.stringify([kind, prm])
++  useEffect(() => stage.current?.build(kind, live.current.prm), [geo]) // eslint-disable-line
++
++  useEffect(() => {
++    let raf = 0
++    let last = 0
++    let acc = 0
++    let shown = 0
++    const loop = (now: number) => {
++      raf = requestAnimationFrame(loop)
++      const s = simr.current
++      const { run, speed, prm, p } = live.current
++      const dt = last ? Math.min(0.05, (now - last) / 1000) : 0
++      last = now
++      if (run) {
++        acc += dt * speed
++        const n = Math.min(4000, Math.floor(acc / DT))
++        acc = Math.min(DT, acc - n * DT)
++        for (let i = 0; i < n; i++) s.step()
++      }
++      stage.current?.render(s, prm, refOf(p, s.kind))
++      if (run && now - shown > 90) {
++        shown = now
++        setTick((v) => v + 1)
++      }
++    }
++    raf = requestAnimationFrame(loop)
++    return () => cancelAnimationFrame(raf)
++  }, [])
++
++  const W = win || (kind === 'tank' ? 300 : 10)
++  const [data, layout] = useCurves(sim, tick, W)
++  const speeds = kind === 'tank' ? [1, 10, 30, 60] : [0.1, 0.25, 0.5, 1, 2]
++  useEffect(() => {
++    setSpeed(kind === 'tank' ? 10 : 1)
++    setWin(0)
++  }, [kind])
++  return (
++    <Split
++      dir="x"
++      init={0.58}
++      a={
++        <div className="flex h-full flex-col">
++          <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-line px-2 py-1">
++            <IconBtn label={run ? '暂停' : '继续'} onClick={() => setRun(!run)} active={!run}>{run ? <Pause size={15} /> : <Play size={15} />}</IconBtn>
++            <IconBtn label="单步（10 ms）" disabled={run} onClick={() => { sim.advance(0.01); setTick(tick + 1) }}><SkipForward size={15} /></IconBtn>
++            <IconBtn label="重置到初始状态" onClick={reset}><RotateCcw size={15} /></IconBtn>
++            <Select label="仿真速度" value={String(speed)} onChange={(v) => setSpeed(Number(v))} options={speeds.map((v) => ({ v: String(v), t: v === 1 ? '实时' : v < 1 ? `慢放 ${v}×` : `加速 ${v}×` }))} />
++            <span className="num ml-1 text-sm text-ink2">t = {sim.t.toFixed(2)} s</span>
++            <span className="flex-1" />
++            <IconBtn label="恢复默认视角" onClick={() => stage.current?.view()}><View size={15} /></IconBtn>
++            <IconBtn label="保存三维画面为 PNG" onClick={() => void (stage.current && fetch(stage.current.shot()).then((r) => r.blob()).then((b) => download(b, safeName(meta.title) + '_三维画面.png')))}><Camera size={15} /></IconBtn>
++          </div>
++          <div className="relative min-h-0 flex-1">
++            <canvas ref={canvas} className="absolute inset-0 h-full w-full touch-none outline-none" aria-label={meta.title + '三维仿真画面，拖动旋转，滚轮缩放'} />
++            {err && <div className="absolute inset-x-3 top-3"><Notice tone="warn">{err}</Notice></div>}
++            <div className="num pointer-events-none absolute top-2 left-2 rounded bg-panel/85 px-2 py-1 text-xs text-ink2">
++              {meta.states.map((s, i) => <div key={s.name} className="flex justify-between gap-3"><span>{s.name}</span><span className="text-ink">{fmt(sim.x[i] * (s.show ?? 1), 3)} {s.unit}</span></div>)}
++              <div className="flex justify-between gap-3"><span>{meta.u.name}</span><span className="text-ink">{fmt(sim.u, 3)} {meta.u.unit}</span></div>
++            </div>
++            {(sim.tripped || sim.event) && <div className="pointer-events-none absolute inset-x-0 bottom-2 text-center"><span className="rounded bg-panel/90 px-2 py-1 text-sm text-warn">{sim.tripped ? '摆角超过 60°，线性控制律已切除，请重置' : sim.event}</span></div>}
++          </div>
++        </div>
++      }
++      b={
++        <div className="flex h-full flex-col">
++          <div className="flex min-h-9 shrink-0 items-center gap-2 border-b border-line px-3 text-sm">
++            <span className="font-semibold">响应曲线</span>
++            <span className="flex-1" />
++            时间窗
++            <Select label="时间窗" value={String(W)} onChange={(v) => setWin(Number(v))} options={(kind === 'tank' ? [60, 300, 600] : [5, 10, 30, 60]).map((v) => ({ v: String(v), t: `${v} s` }))} />
++          </div>
++          <Plot id={id} title={meta.title + '响应曲线'} data={data} layout={layout} rev={tick} className="min-h-0 w-full flex-1" />
++        </div>
++      }
++    />
++  )
++}
++
++export default function LabModule() {
++  const p = useProject((s) => s.p)
++  const up = useProject((s) => s.up)
++  const kind = p.lab.kind
++  const m = LAB[kind]
++  const c = p.lab.ctrl[kind]
++  const prm = labParams(p, kind)
++  const ref = p.lab.ref
++  const h = useRef<{ sim: Sim; reset: () => void } | null>(null)
++  const grab = useCallback((a: { sim: Sim; reset: () => void }) => { h.current = a }, [])
++  const [poles, setPoles] = useState<any[] | null>(null)
++  const [, force] = useState(0)
++  const setC = (x: Partial<LabCtrl>, key?: string) => up({ lab: { ctrl: { [kind]: x } } }, key)
++  const setR = (k: string, v: number, key = 'ref-' + k) => up({ lab: { ref: { [k]: v } } }, key)
++  const lqr = kind === 'pendulum' || kind === 'ballbeam'
++  const design = async (q = c.q!, r = c.r!, key = '') => {
++    try {
++      const d = await api('/lab/lqr', { kind, params: p.lab.params[kind] ?? EMPTY, q, r })
++      setC({ K: d.K.map((x: number) => Number(x.toPrecision(5))), q, r }, key)
++      setPoles(d.poles)
++    } catch (e) {
++      toast('error', (e as Error).message)
++    }
++  }
++  useEffect(() => setPoles(null), [kind])
++  const MODES: Record<LabKind, { v: string; t: string }[]> = {
++    pendulum: [{ v: 'lqr', t: '状态反馈（LQR）' }, { v: 'off', t: '不加控制' }],
++    ballbeam: [{ v: 'lqr', t: '状态反馈（LQR）' }, { v: 'off', t: '手动给定' }],
++    motor: [{ v: 'pid', t: 'PID 调速' }, { v: 'off', t: '开环电压' }],
++    tank: [{ v: 'pid', t: 'PID 控制' }, { v: 'off', t: '开环电压' }],
++    msd: [{ v: 'force', t: '外力激励' }, { v: 'pid', t: 'PID 定位' }],
++  }
++  const lims: Record<string, [number, number, number]> = { motor: [2, 20, 0.05], tank: [100, 5, 50], msd: [300, 300, 60] }
++  return (
++    <Frame
++      module="lab"
++      title="3D 物理实验室"
++      toolbar={<Segmented label="实验" value={kind} onChange={(v) => up({ lab: { kind: v } })} options={KINDS} />}
++      main={<LabView p={p} id="lab" api={grab} />}
++      panel={
++        <>
++          <Section title="控制器">
++            <Segmented full value={c.mode} onChange={(mode) => setC({ mode })} options={MODES[kind]} />
++            {(c.mode === 'lqr' || c.mode === 'pid') && <Slider label={m.ref.name} value={refOf(p, kind)} min={m.ref.min} max={m.ref.max} unit={m.ref.unit} onChange={(v) => setR(kind, v)} />}
++            {c.mode === 'off' && kind !== 'pendulum' && <Slider label={m.u.name} value={ref[kind + '_u'] ?? 0} min={m.u.min} max={m.u.max} unit={m.u.unit} onChange={(v) => setR(kind + '_u', v)} />}
++            {c.mode === 'force' && (
++              <>
++                <Slider label="外力幅值" value={ref.msd_F ?? 0} min={-20} max={20} unit="N" onChange={(v) => setR('msd_F', v)} />
++                <Slider label="激励角频率（0 为恒力）" value={ref.msd_w ?? 0} min={0} max={15} unit="rad/s" onChange={(v) => setR('msd_w', v)} />
++                <Button onClick={() => up({ lab: { ref: { msd_F: ref.msd_F || 4, msd_w: Number(Math.sqrt(prm.k / prm.m).toPrecision(4)) } } })}>设为固有频率，观察共振</Button>
++              </>
++            )}
++            {c.mode === 'pid' && (['kp', 'ki', 'kd'] as const).map((k, i) => <Slider key={kind + k} label={['Kp', 'Ki', 'Kd'][i]} tex={['K_p', 'K_i', 'K_d'][i]} value={c[k] ?? 0} min={0} max={lims[kind][i]} onChange={(v) => setC({ [k]: v }, 'lab-' + k)} />)}
++            {c.mode === 'lqr' && (
++              <>
++                <p className="pt-1 text-xs text-ink3">反馈增益 u = −K(x − x_r)</p>
++                <div className="grid grid-cols-2 gap-1.5">
++                  {m.states.map((s, i) => <Field key={i} label={<>k<sub>{i + 1}</sub></>}><Num label={`反馈增益 ${s.name}`} width="5.6rem" value={c.K?.[i] ?? 0} onChange={(v) => v !== null && setC({ K: c.K!.map((x, j) => (j === i ? v : x)) })} /></Field>)}
++                </div>
++                <p className="pt-1 text-xs text-ink3">LQR 权重：Q 越大该状态收敛越快，R 越大控制越省力</p>
++                {m.states.map((s, i) => <Slider key={kind + i} label={`q${i + 1}（${s.name}）`} log value={c.q?.[i] ?? 1} min={0.1} max={1000} onChange={(v) => void design(c.q!.map((x, j) => (j === i ? v : x)), c.r!, 'lqr' + i)} />)}
++                <Slider label="R（控制量）" log value={c.r ?? 1} min={0.01} max={10} onChange={(v) => void design(c.q!, v, 'lqr-r')} />
++                <Button onClick={() => void design()}>按当前物理参数重新设计</Button>
++                {poles && <div className="text-xs text-ink2">线性化闭环极点：<span className="num">{poles.filter((z) => z.im >= 0).map((z) => (z.im ? `${fmt(z.re, 3)}±j${fmt(z.im, 3)}` : fmt(z.re, 3))).join('，')}</span></div>}
++              </>
++            )}
++          </Section>
++          <Section title="施加扰动">
++            <div className="grid grid-cols-2 gap-1.5">
++              {m.kicks.map((k) => <Button key={k.id} active={['load', 'valve'].includes(k.id) ? !!h.current?.sim.hold : undefined} onClick={() => { h.current?.sim.kick(k.id); force((v) => v + 1) }}>{k.t}</Button>)}
++            </div>
++            {kind === 'motor' && <Slider label="负载转矩" value={ref.motor_TL ?? 0.2} min={0} max={1} unit="N·m" onChange={(v) => { setR('motor_TL', v); if (h.current?.sim.hold) h.current.sim.hold = v }} />}
++          </Section>
++          <Section title="物理参数" right={<Button kind="ghost" onClick={() => up({ lab: { params: { ...p.lab.params, [kind]: { ...defaults(kind) } } } })}>恢复默认</Button>}>
++            {m.params.map((q) => <Slider key={kind + q.k} label={q.name} value={prm[q.k]} min={q.min} max={q.max} unit={q.unit} onChange={(v) => up({ lab: { params: { ...p.lab.params, [kind]: { ...prm, [q.k]: Math.max(v, q.min > 0 ? q.min / 10 : 0) } } } }, 'lab-' + q.k)} />)}
++            {lqr && <Check on={!!ref.auto} onChange={(v) => setR('auto', v ? 1 : 0)}>参数变化时自动重新设计 LQR</Check>}
++            {kind === 'msd' && <Metric name="阻尼比 ζ" value={fmt(prm.c / (2 * Math.sqrt(prm.k * prm.m)))} />}
++            {kind === 'msd' && <Metric name="固有频率 ωn" value={fmt(Math.sqrt(prm.k / prm.m))} unit="rad/s" />}
++          </Section>
++          <Section title="初始状态">
++            {m.init.map((q) => <Slider key={kind + q.i} label={q.name} value={ref[`${kind}_i${q.i}`] ?? q.def} min={q.min} max={q.max} unit={q.unit} onChange={(v) => setR(`${kind}_i${q.i}`, v)} />)}
++            <p className="text-xs text-ink3">修改后从新的初始状态重新开始仿真。画面由四阶龙格-库塔法（步长 0.5 ms）求解非线性微分方程得到。</p>
++          </Section>
++          <AutoLqr on={lqr && !!ref.auto && c.mode === 'lqr'} dep={JSON.stringify(p.lab.params[kind] ?? {})} run={() => void design(c.q, c.r, 'lab-auto')} />
++        </>
++      }
++    />
++  )
++}
++
++function AutoLqr({ on, dep, run }: { on: boolean; dep: string; run: () => void }) {
++  const first = useRef(true)
++  useEffect(() => {
++    if (first.current) {
++      first.current = false
++      return
++    }
++    if (!on) return
++    const t = setTimeout(run, 250)
++    return () => clearTimeout(t)
++    // eslint-disable-next-line
++  }, [dep, on])
++  return null
++}
+diff --git a/frontend/src/modules/pid.tsx b/frontend/src/modules/pid.tsx
+new file mode 100644
+index 0000000..5df1541
+--- /dev/null
++++ b/frontend/src/modules/pid.tsx
+@@ -0,0 +1,217 @@
++import { Copy, Plus, Trash2, Wand2 } from 'lucide-react'
++import { useMemo, useState } from 'react'
++import { ErrorBox, Frame } from '../components/Frame'
++import { Plot, axis } from '../components/Plot'
++import { Tex } from '../components/Tex'
++import { Button, Check, Field, IconBtn, Metric, Notice, Num, Section, Segmented, Select, Slider, Switch } from '../components/ui'
++import { api, useCompute } from '../lib/api'
++import { fmt } from '../lib/fmt'
++import { usePalette } from '../lib/theme'
++import type { PidC, PidOpt, Project } from '../lib/types'
++import { useProject } from '../store/project'
++import { toast } from '../store/ui'
++import { RootList, StabilityRow, SystemCard } from './common'
++
++export const usePid = (p: Project) => useCompute('/pid/simulate', { system: p.system, runs: [{ name: '当前参数', c: p.pid.c }, ...p.pid.schemes.filter((s) => s.visible).map((s) => ({ name: s.name, c: s.c }))], options: p.pid.opt })
++
++export function PidChart({ p, id }: { p: Project; id: string }) {
++  const c = usePalette()
++  const { data: d, error } = usePid(p)
++  const o = p.pid.opt
++  const [tr, lay] = useMemo(() => {
++    const ax = (t: string, dom: [number, number], e: any = {}) => axis(c, t, { domain: dom, ...e })
++    const L: any = {
++      showlegend: true, hovermode: 'x', margin: { l: 62, r: 18, t: 32, b: 44 }, shapes: [], annotations: [],
++      xaxis: axis(c, '时间 t (s)', { anchor: 'y3', range: d ? [0, d.T] : undefined }),
++      yaxis: ax('输出 y', [0.46, 1]), yaxis2: ax('误差 e', [0.24, 0.42]), yaxis3: ax('控制量 u', [0, 0.19]),
++    }
++    if (!d) return [[], L]
++    const T: any[] = [{ x: d.runs[0].t, y: d.runs[0].r, name: '设定值 r', mode: 'lines', line: { color: c.muted, width: 1.6, dash: 'dash' }, hovertemplate: 'r=%{y:.4g}<extra></extra>' }]
++    d.runs.forEach((r: any, i: number) => {
++      const col = c.s[i % c.s.length]
++      const w = i === 0 ? 2.6 : 1.8
++      const mk = (k: string, ya: string, l: string) => T.push({ x: r.t, y: r[k], yaxis: ya, name: r.name, legendgroup: r.name + i, showlegend: k === 'y', mode: 'lines', line: { color: col, width: w }, hovertemplate: `${r.name} ${l}=%{y:.4g}<extra></extra>` })
++      mk('y', 'y', 'y')
++      mk('e', 'y2', 'e')
++      if (o.saturation_on) T.push({ x: r.t, y: r.v, yaxis: 'y3', name: `${r.name} 限幅前`, showlegend: false, mode: 'lines', line: { color: col, width: 1, dash: 'dot' }, opacity: 0.7, hovertemplate: `${r.name} 限幅前 v=%{y:.4g}<extra></extra>` })
++      mk('u', 'y3', 'u')
++    })
++    if (o.saturation_on) for (const q of [o.umax, o.umin]) L.shapes.push({ type: 'line', xref: 'paper', x0: 0, x1: 1, yref: 'y3', y0: q, y1: q, line: { color: c.bad, width: 1, dash: 'dash' } })
++    if (o.saturation_on) {
++      const v = d.runs.flatMap((r: any) => r.u).filter((x: any) => x != null)
++      const lo = Math.min(...v)
++      const hi = Math.max(...v)
++      const pad = (hi - lo || 1) * 0.25
++      L.yaxis3.range = [lo - pad, hi + pad]
++    }
++    if (o.disturbance_on) {
++      L.shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: o.disturbance_time, x1: o.disturbance_time, y0: 0, y1: 1, line: { color: c.warn, width: 1, dash: 'dot' } })
++      L.annotations.push({ x: o.disturbance_time, y: 0.46, xref: 'x', yref: 'paper', yanchor: 'bottom', xanchor: 'left', xshift: 4, text: '加入扰动', showarrow: false, font: { size: 11, color: c.warn } })
++    }
++    if (o.reference === 'step') {
++      L.shapes.push({ type: 'rect', xref: 'paper', x0: 0, x1: 1, yref: 'y', y0: o.setpoint * (1 - o.band), y1: o.setpoint * (1 + o.band), fillcolor: c.dark ? 'rgba(90,190,130,.12)' : 'rgba(20,120,70,.08)', line: { width: 0 }, layer: 'below' })
++      const m = d.runs[0].metrics
++      if (m.peak != null) {
++        T.push({ x: [m.peak_time], y: [m.peak], mode: 'markers', showlegend: false, name: '峰值', marker: { size: 9, color: c.bg, line: { width: 2, color: c.s[0] } }, hovertemplate: `峰值 ${fmt(m.peak)}，t=${fmt(m.peak_time)} s<extra></extra>` })
++        L.annotations.push({ x: m.peak_time, y: m.peak, xref: 'x', yref: 'y', text: `σ=${fmt(m.overshoot, 3)}%`, showarrow: false, yshift: 14, xshift: 24, font: { size: 11, color: c.ink2 }, bgcolor: c.bg })
++      }
++      if (m.settling) L.shapes.push({ type: 'line', xref: 'x', yref: 'y domain', x0: m.settling, x1: m.settling, y0: 0, y1: 1, line: { color: c.good, width: 1, dash: 'dash' } })
++    }
++    return [T, L]
++  }, [d, c, o])
++  return (
++    <div className="relative h-full">
++      <ErrorBox error={error} />
++      <Plot id={id} title="PID 控制响应" data={tr} layout={lay} rev={`${o.reference}${o.duration}${JSON.stringify(p.system.expr)}`} />
++    </div>
++  )
++}
++
++const FORM = { P: 'K_p', PI: 'K_p+\\dfrac{K_i}{s}', PD: 'K_p+K_d\\dfrac{Ns}{s+N}', PID: 'K_p+\\dfrac{K_i}{s}+K_d\\dfrac{Ns}{s+N}' }
++type Kind = keyof typeof FORM
++const strip = (t: Kind, c: PidC): PidC => ({ ...c, ki: t.includes('I') ? c.ki : 0, kd: t.includes('D') ? c.kd : 0 })
++const upper = (v: number) => Math.max(1, Number((Math.abs(v) * 3 || 10).toPrecision(1)))
++
++export default function PidModule() {
++  const p = useProject((s) => s.p)
++  const up = useProject((s) => s.up)
++  const { data: d } = usePid(p)
++  const c = usePalette()
++  const { type, c: k, opt: o, schemes } = p.pid
++  const [busy, setBusy] = useState('')
++  const [tuned, setTuned] = useState('')
++  const set = (patch: Partial<PidC>, key?: string) => up({ pid: { c: patch } }, key)
++  const so = (patch: Partial<PidOpt>, key?: string) => up({ pid: { opt: patch } }, key)
++  const setType = (t: Kind) => {
++    const q = strip(t, k)
++    if (t.includes('I') && !q.ki) q.ki = Number((k.kp || 1).toPrecision(2))
++    if (t.includes('D') && !q.kd) q.kd = Number(((k.kp || 1) / 20).toPrecision(2))
++    up({ pid: { type: t, c: q } })
++  }
++  const tune = async (method: 'zn' | 'itae') => {
++    setBusy(method)
++    try {
++      const r = await api('/pid/tune', { system: p.system, method, kind: type, c: k, options: o })
++      const q = r[type]
++      const rd = (x: number) => Number((x || 0).toPrecision(4))
++      up({ pid: { c: { kp: rd(q.kp), ki: rd(q.ki), kd: rd(q.kd) } } })
++      setTuned(method === 'zn' ? `临界增益 Ku=${fmt(r.Ku)}，临界周期 Tu=${fmt(r.Tu)} s，按齐格勒-尼科尔斯公式取值。该方法超调通常偏大，可作为微调起点。` : 'ITAE 数值寻优完成。目标函数含控制量惩罚，由同一仿真内核计算。')
++    } catch (e) {
++      toast('error', (e as Error).message)
++    } finally {
++      setBusy('')
++    }
++  }
++  const r0 = d?.runs[0]
++  const m = r0?.metrics
++  const gain = (n: 'kp' | 'ki' | 'kd', tex: string) => {
++    const key = tex
++    const r = p.ranges[key] ?? { min: 0, max: upper(k[n]) }
++    return <Slider key={n} label={key} tex={key.replace(/(\w)(\w)/, '$1_$2')} value={k[n]} min={r.min} max={r.max} onChange={(v) => set({ [n]: v }, 'pid-' + n)} onRange={(min, max) => up({ ranges: { ...p.ranges, [key]: { min, max } } })} />
++  }
++  return (
++    <Frame
++      module="pid"
++      title="PID 控制器"
++      toolbar={<Segmented label="控制器类型" value={type} onChange={setType} options={(['P', 'PI', 'PD', 'PID'] as const).map((v) => ({ v, t: v }))} />}
++      main={<PidChart p={p} id="pid" />}
++      panel={
++        <>
++          <Section title="控制器参数">
++            <Tex block tex={`C(s)=${FORM[type]}`} />
++            {gain('kp', 'Kp')}
++            {type.includes('I') && gain('ki', 'Ki')}
++            {type.includes('D') && gain('kd', 'Kd')}
++            {type.includes('D') && (
++              <>
++                <Field label="微分滤波系数 N" hint="微分环节的滤波带宽，越大越接近理想微分，也越容易放大噪声"><Num value={k.n} min={0.1} onChange={(n) => n && set({ n })} unit="rad/s" width="7rem" /></Field>
++                <Check on={o.d_on_measurement} onChange={(v) => so({ d_on_measurement: v })}>微分先行（仅对测量值微分）</Check>
++              </>
++            )}
++            <div className="flex gap-2 pt-1">
++              <Button disabled={!!busy} onClick={() => void tune('zn')} title="齐格勒-尼科尔斯临界比例度法"><Wand2 size={14} />{busy === 'zn' ? '计算中…' : '临界比例度法'}</Button>
++              <Button disabled={!!busy} onClick={() => void tune('itae')} title="以 ITAE 指标数值寻优"><Wand2 size={14} />{busy === 'itae' ? '寻优中…' : 'ITAE 寻优'}</Button>
++            </div>
++            {tuned && <Notice>{tuned}</Notice>}
++          </Section>
++          <Section title="性能指标">
++            {r0 && (
++              <>
++                <StabilityRow s={r0.stability} />
++                {o.reference === 'step' && (
++                  <>
++                    <Metric name="超调量 σ%" value={fmt(m.overshoot)} unit="%" />
++                    <Metric name="上升时间 tr（10%～90%）" value={fmt(m.rise_time)} unit="s" />
++                    <Metric name={`调节时间 ts（±${o.band * 100}%）`} value={m.settling == null ? '仿真时段内未进入' : fmt(m.settling)} unit={m.settling == null ? undefined : 's'} />
++                  </>
++                )}
++                <Metric name="末段平均误差 ess" value={fmt(m.ess)} />
++                <Metric name="控制量范围" value={`${fmt(m.umin, 3)} ～ ${fmt(m.umax, 3)}`} />
++                <Metric name="ITAE" value={fmt(m.itae)} />
++                {o.disturbance_on && <Metric name="扰动最大偏差" value={fmt(m.dev)} />}
++                {o.disturbance_on && <Metric name="扰动恢复时间" value={m.recover == null ? '未恢复' : fmt(m.recover)} unit={m.recover == null ? undefined : 's'} />}
++                <div className="py-1 text-sm"><div className="text-xs text-ink3">闭环极点</div><RootList roots={r0.poles} /></div>
++              </>
++            )}
++          </Section>
++          <SystemCard plant />
++          <Section title="给定信号">
++            <Field label="类型"><Select label="给定信号类型" value={o.reference} onChange={(reference) => so({ reference })} options={[{ v: 'step', t: '阶跃' }, { v: 'square', t: '方波' }, { v: 'sine', t: '正弦' }, { v: 'ramp', t: '斜坡' }]} /></Field>
++            <Field label={o.reference === 'ramp' ? '斜率' : '设定值'}><Num value={o.setpoint} onChange={(v) => v !== null && so({ setpoint: v })} /></Field>
++            {(o.reference === 'square' || o.reference === 'sine') && <Field label="周期"><Num value={o.period} min={1e-6} onChange={(v) => v && so({ period: v })} unit="s" /></Field>}
++            <Field label="误差带"><Segmented value={o.band} onChange={(band) => so({ band })} options={[{ v: 0.02, t: '±2%' }, { v: 0.05, t: '±5%' }]} /></Field>
++            <Field label="仿真时长"><Num value={o.duration || null} allowEmpty placeholder="自动" min={0} onChange={(v) => so({ duration: v ?? 0 })} unit="s" /></Field>
++          </Section>
++          <Section title="扰动、噪声与执行器">
++            <Switch on={o.disturbance_on} onChange={(v) => so({ disturbance_on: v })}>阶跃扰动</Switch>
++            {o.disturbance_on && (
++              <div className="space-y-1.5 pl-9">
++                <Field label="作用点"><Segmented value={o.disturbance_at} onChange={(v) => so({ disturbance_at: v })} options={[{ v: 'input', t: '对象输入' }, { v: 'output', t: '对象输出' }]} /></Field>
++                <Field label="幅值"><Num value={o.disturbance} onChange={(v) => v !== null && so({ disturbance: v })} /></Field>
++                <Field label="加入时刻"><Num value={o.disturbance_time} min={0} onChange={(v) => v !== null && so({ disturbance_time: v })} unit="s" /></Field>
++              </div>
++            )}
++            <Switch on={o.noise_on} onChange={(v) => so({ noise_on: v })}>测量噪声</Switch>
++            {o.noise_on && (
++              <div className="space-y-1.5 pl-9">
++                <Field label="标准差"><Num value={o.noise} min={0} onChange={(v) => v !== null && so({ noise: v })} /></Field>
++                <Field label="噪声序列编号" hint="同一编号产生同一噪声序列，便于公平比较不同参数"><Num value={o.seed} min={0} onChange={(v) => v !== null && so({ seed: Math.round(v) })} /></Field>
++              </div>
++            )}
++            <Switch on={o.saturation_on} onChange={(v) => so({ saturation_on: v })}>执行器饱和</Switch>
++            {o.saturation_on && (
++              <div className="space-y-1.5 pl-9">
++                <Field label="上限"><Num value={o.umax} onChange={(v) => v !== null && so({ umax: v })} /></Field>
++                <Field label="下限"><Num value={o.umin} onChange={(v) => v !== null && so({ umin: v })} /></Field>
++                <Field label="抗积分饱和"><Select label="抗积分饱和" value={o.antiwindup} onChange={(v) => so({ antiwindup: v })} options={[{ v: 'none', t: '不处理' }, { v: 'back', t: '反算法' }, { v: 'clamp', t: '条件积分' }]} /></Field>
++                {o.antiwindup === 'back' && <Field label="跟踪时间 Tt"><Num value={o.tt || null} allowEmpty placeholder="自动" min={0} onChange={(v) => so({ tt: v ?? 0 })} unit="s" /></Field>}
++              </div>
++            )}
++          </Section>
++          <Section title="参数方案与对比" right={<IconBtn label="保存当前参数为方案" onClick={() => { up({ pid: { schemes: [...schemes, { name: `方案 ${schemes.length + 1}（${type}）`, visible: true, c: k }] } }); toast('ok', '已保存为方案') }} disabled={schemes.length >= 7}><Plus size={15} /></IconBtn>}>
++            {!schemes.length && <p className="text-sm text-ink3">点击右上角加号保存当前参数，可与后续调整的参数对比。</p>}
++            {schemes.map((s, i) => {
++              const vi = schemes.slice(0, i).filter((x) => x.visible).length + 1
++              const r = s.visible ? d?.runs[vi]?.metrics : null
++              const edit = (patch: any) => up({ pid: { schemes: schemes.map((x, j) => (j === i ? { ...x, ...patch } : x)) } })
++              return (
++                <div key={i} className="border-b border-line pb-1.5 last:border-0">
++                  <div className="flex items-center gap-1">
++                    <Check color={s.visible ? c.s[vi % c.s.length] : c.muted} on={s.visible} onChange={(visible) => edit({ visible })} />
++                    <input aria-label="方案名称" value={s.name} onChange={(e) => edit({ name: e.target.value })} className="h-6 min-w-0 flex-1 rounded border border-transparent bg-transparent px-1 text-sm hover:border-line2 focus:border-accent focus:outline-none" />
++                    <IconBtn label="载入该方案" onClick={() => up({ pid: { c: s.c, type: s.c.ki && s.c.kd ? 'PID' : s.c.ki ? 'PI' : s.c.kd ? 'PD' : 'P' } })}><Copy size={14} /></IconBtn>
++                    <IconBtn label="删除方案" onClick={() => up({ pid: { schemes: schemes.filter((_, j) => j !== i) } })}><Trash2 size={14} /></IconBtn>
++                  </div>
++                  <div className="num pl-6 text-xs text-ink3">
++                    Kp={fmt(s.c.kp)}，Ki={fmt(s.c.ki)}，Kd={fmt(s.c.kd)}
++                    {r && o.reference === 'step' && <><br />σ={fmt(r.overshoot, 3)}%，ts={r.settling == null ? '未进入' : fmt(r.settling, 3) + ' s'}，ess={fmt(r.ess, 3)}</>}
++                  </div>
++                </div>
++              )
++            })}
++          </Section>
++        </>
++      }
++    />
++  )
++}
+diff --git a/frontend/src/modules/routh.tsx b/frontend/src/modules/routh.tsx
+index f0bba0b..fd56c5f 100644
+--- a/frontend/src/modules/routh.tsx
++++ b/frontend/src/modules/routh.tsx
+@@ -4,7 +4,7 @@ import { Frame } from '../components/Frame'
+ import { Plot, axis } from '../components/Plot'
+ import { Split } from '../components/Split'
+ import { Tex } from '../components/Tex'
+-import { Badge, Button, Check, Field, IconBtn, Metric, Notice, Num, Section, Select, Slider, cx, stText, stTone } from '../components/ui'
++import { Badge, Button, Check, IconBtn, Metric, Notice, Num, Section, Slider, cx, stText, stTone } from '../components/ui'
+ import { api, toNum, useCompute } from '../lib/api'
+ import { fmt, fmtC, paramTex, paramText } from '../lib/fmt'
+ import { usePalette } from '../lib/theme'
+@@ -254,4 +254,3 @@ export default function RouthModule() {
+     />
+   )
+ }
+-export { Field, Select }
+diff --git a/frontend/src/shell/actions.ts b/frontend/src/shell/actions.ts
+new file mode 100644
+index 0000000..b24ae3f
+--- /dev/null
++++ b/frontend/src/shell/actions.ts
+@@ -0,0 +1,74 @@
++import { api } from '../lib/api'
++import { download, safeName } from '../lib/export'
++import { DEFAULT, sanitize, useProject } from '../store/project'
++import { toast, useUi } from '../store/ui'
++
++const err = (e: unknown) => toast('error', (e as Error).message)
++
++export async function save(name?: string, asNew = false): Promise<boolean> {
++  const s = useProject.getState()
++  if (!name && s.id === null) {
++    useUi.getState().set({ dialog: 'save' })
++    return false
++  }
++  const p = s.p
++  const nm = name ?? s.name
++  try {
++    const { id } = await api('/projects', { id: asNew ? null : s.id, name: nm, data: p })
++    // 保存期间若又有修改，仍保持未保存标记
++    useProject.getState().mark({ id, name: nm, dirty: useProject.getState().p !== p })
++    toast('ok', `已保存“${nm}”`)
++    return true
++  } catch (e) {
++    err(e)
++    return false
++  }
++}
++export async function openProject(id: number) {
++  try {
++    const r = await api(`/projects/${id}`)
++    useProject.getState().load(sanitize(DEFAULT, r.data) ?? {}, { name: r.name, id: r.id })
++    useUi.getState().set({ dialog: null })
++    toast('ok', `已打开“${r.name}”`)
++  } catch (e) {
++    err(e)
++  }
++}
++export function newProject() {
++  useProject.getState().load({}, {})
++  toast('info', '已新建项目，按 Ctrl+Z 可恢复之前的内容')
++}
++export function exportJson() {
++  const { p, name } = useProject.getState()
++  download(JSON.stringify({ format: 'controllab', version: 1, name, saved: new Date().toISOString(), data: p }, null, 2), safeName(name) + '.controllab.json', 'application/json')
++}
++export async function importFile(f: File) {
++  try {
++    if (f.size > 5e6) throw new Error('文件过大，不是有效的 ControlLab 项目文件')
++    let j: any
++    try {
++      j = JSON.parse(await f.text())
++    } catch {
++      throw new Error('文件不是有效的 JSON，无法导入')
++    }
++    const d = j?.format === 'controllab' ? sanitize(DEFAULT, j.data) : null
++    if (!d) throw new Error('这不是 ControlLab 项目文件')
++    useProject.getState().load(d, { name: String(j.name || f.name.replace(/(\.controllab)?\.json$/i, '')).slice(0, 80) })
++    toast('ok', '项目已导入，按 Ctrl+Z 可恢复之前的内容')
++  } catch (e) {
++    err(e)
++  }
++}
++export function pickFile() {
++  const i = document.createElement('input')
++  i.type = 'file'
++  i.accept = '.json,application/json'
++  i.onchange = () => i.files?.[0] && void importFile(i.files[0])
++  i.click()
++}
++export function present(on?: boolean) {
++  const v = on ?? !useUi.getState().present
++  useUi.getState().set({ present: v })
++  if (v) void document.documentElement.requestFullscreen?.().catch(() => {})
++  else if (document.fullscreenElement) void document.exitFullscreen()
++}
+diff --git a/frontend/src/shell/dialogs.tsx b/frontend/src/shell/dialogs.tsx
+new file mode 100644
+index 0000000..79590f1
+--- /dev/null
++++ b/frontend/src/shell/dialogs.tsx
+@@ -0,0 +1,286 @@
++import { Trash2 } from 'lucide-react'
++import { useEffect, useMemo, useState } from 'react'
++import { createPortal } from 'react-dom'
++import { teachBody } from '../components/Frame'
++import { Paper } from '../components/Solution'
++import { Rich } from '../components/Tex'
++import { Button, Check, Dialog, Field, IconBtn, Notice, Num, Segmented } from '../components/ui'
++import { api } from '../lib/api'
++import { chartCsv, chartImage, download, exportChart, listCharts, safeName, withLight } from '../lib/export'
++import { fmt } from '../lib/fmt'
++import type { ModuleId, Project, Solution } from '../lib/types'
++import { DEFAULT, sanitize, useProject } from '../store/project'
++import { toast, useUi } from '../store/ui'
++import { openProject, save } from './actions'
++import { KEYS } from './keys'
++
++const close = () => useUi.getState().set({ dialog: null })
++const when = (t: number) => new Date(t * 1000).toLocaleString('zh-CN', { hour12: false })
++const input = 'h-8 w-full rounded-md border border-line2 bg-panel px-2.5 text-base outline-none focus:border-accent'
++
++function SaveDialog() {
++  const s = useProject()
++  const [name, setName] = useState(s.name === '未命名项目' ? '' : s.name)
++  const go = async (asNew: boolean) => name.trim() && (await save(name.trim(), asNew)) && close()
++  return (
++    <Dialog title="保存项目" onClose={close} width="26rem" footer={<>
++      {s.id !== null && <Button onClick={() => void go(true)} disabled={!name.trim()}>另存为新项目</Button>}
++      <Button kind="primary" onClick={() => void go(false)} disabled={!name.trim()}>保存</Button>
++    </>}>
++      <label className="block text-sm text-ink2">项目名称
++        <input autoFocus className={input + ' mt-1'} value={name} maxLength={80} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void go(false)} placeholder="例如：三阶系统校正" />
++      </label>
++    </Dialog>
++  )
++}
++
++function Projects() {
++  const [list, setList] = useState<any[] | null>(null)
++  const [ask, setAsk] = useState<number | null>(null)
++  const id = useProject((s) => s.id)
++  const load = () => void api('/projects').then(setList, (e) => { setList([]); toast('error', e.message) })
++  useEffect(load, [])
++  const del = async (x: any) => {
++    await api(`/projects/${x.id}`, undefined, 'DELETE').catch((e) => toast('error', e.message))
++    if (x.id === id) useProject.getState().mark({ id: null, dirty: true })
++    setAsk(null)
++    load()
++  }
++  return (
++    <Dialog title="打开项目" onClose={close}>
++      {list?.length === 0 && <p className="py-8 text-center text-ink3">还没有保存过项目。按 Ctrl+S 保存当前内容。</p>}
++      <ul>
++        {list?.map((x) => (
++          <li key={x.id} className="flex items-center gap-1 border-b border-line last:border-0">
++            <button type="button" className="min-w-0 flex-1 rounded px-2 py-2 text-left hover:bg-hover" onClick={() => void openProject(x.id)}>
++              <span className="block truncate text-base font-medium">{x.name}{x.id === id && <span className="ml-2 text-xs font-normal text-accent">当前项目</span>}</span>
++              <span className="text-xs text-ink3">修改于 {when(x.updated)}</span>
++            </button>
++            {ask === x.id ? <><Button kind="danger" onClick={() => void del(x)}>确认删除</Button><Button kind="ghost" onClick={() => setAsk(null)}>取消</Button></> : <IconBtn label={`删除 ${x.name}`} onClick={() => setAsk(x.id)}><Trash2 size={14} /></IconBtn>}
++          </li>
++        ))}
++      </ul>
++    </Dialog>
++  )
++}
++
++function History() {
++  const [list, setList] = useState<any[] | null>(null)
++  useEffect(() => void api('/history').then(setList, (e) => { setList([]); toast('error', e.message) }), [])
++  const open = async (x: any) => {
++    try {
++      const r = await api(`/history/${x.id}`)
++      useProject.getState().load(sanitize(DEFAULT, r.data) ?? {}, { name: r.name })
++      toast('ok', '已恢复历史版本，按 Ctrl+Z 可撤销')
++      close()
++    } catch (e) {
++      toast('error', (e as Error).message)
++    }
++  }
++  return (
++    <Dialog title="历史版本" onClose={close}>
++      <p className="mb-2 text-sm text-ink3">编辑过程中每隔几分钟自动留存一份，最多保留 60 份。</p>
++      {list?.length === 0 && <p className="py-8 text-center text-ink3">还没有历史版本。</p>}
++      {list?.map((x) => (
++        <button key={x.id} type="button" onClick={() => void open(x)} className="flex w-full items-center justify-between gap-3 border-b border-line px-2 py-2 text-left last:border-0 hover:bg-hover">
++          <span className="truncate text-base">{x.name || '未命名项目'}</span>
++          <span className="num shrink-0 text-xs text-ink3">{when(x.updated)}</span>
++        </button>
++      ))}
++    </Dialog>
++  )
++}
++
++function Export() {
++  const [list] = useState(listCharts)
++  const [sel, setSel] = useState(list.map((c) => c.id))
++  const [f, setF] = useState<'png' | 'svg' | 'pdf' | 'csv'>('png')
++  const [w, setW] = useState(1200)
++  const [h, setH] = useState(750)
++  const [light, setLight] = useState(true)
++  const [busy, setBusy] = useState(false)
++  const run = async () => {
++    setBusy(true)
++    try {
++      const on = list.filter((c) => sel.includes(c.id))
++      if (f === 'csv') for (const c of on) download(chartCsv(c), safeName(c.title) + '.csv', 'text/csv;charset=utf-8')
++      else await withLight(light, async () => { for (const c of on) await exportChart(c, f, w, h) })
++      toast('ok', `已导出 ${on.length} 个文件`)
++      close()
++    } catch (e) {
++      toast('error', '导出失败：' + (e as Error).message)
++    } finally {
++      setBusy(false)
++    }
++  }
++  return (
++    <Dialog title="导出图像与数据" onClose={close} width="30rem" footer={<Button kind="primary" disabled={!sel.length || busy} onClick={() => void run()}>{busy ? '正在导出…' : '导出'}</Button>}>
++      {!list.length ? <p className="py-6 text-center text-ink3">当前页面没有图表。请先切换到分析模块。</p> : (
++        <div className="space-y-3">
++          <div><div className="mb-1 text-sm text-ink2">选择图表</div>{list.map((c) => <Check key={c.id} on={sel.includes(c.id)} onChange={(v) => setSel(v ? [...sel, c.id] : sel.filter((x) => x !== c.id))}>{c.title}</Check>)}</div>
++          <Field label="格式"><Segmented value={f} onChange={setF} options={[{ v: 'png', t: 'PNG' }, { v: 'svg', t: 'SVG' }, { v: 'pdf', t: 'PDF' }, { v: 'csv', t: 'CSV 数据' }]} /></Field>
++          {f !== 'csv' && <>
++            <Field label="尺寸（像素）"><span className="flex items-center gap-1"><Num value={w} min={300} max={4000} onChange={(v) => v && setW(v)} label="宽度" />×<Num value={h} min={200} max={4000} onChange={(v) => v && setH(v)} label="高度" /></span></Field>
++            <Check on={light} onChange={setLight}>使用白色背景（适合打印和插入文档）</Check>
++            <p className="text-xs text-ink3">{f === 'png' ? `按 3 倍精度输出，实际 ${w * 3}×${h * 3} 像素。` : 'SVG 与 PDF 为矢量格式，放大不失真。'}</p>
++          </>}
++          {f === 'csv' && <p className="text-xs text-ink3">包含图中每条曲线的计算数据，可用 Excel 直接打开。</p>}
++        </div>
++      )}
++    </Dialog>
++  )
++}
++
++const MODNAME: Record<ModuleId, string> = { tf: '传递函数分析', time: '时域分析', rlocus: '根轨迹分析', bode: '频域分析（伯德图）', nyquist: '奈奎斯特稳定性分析', routh: '劳斯稳定判据', pid: 'PID 控制器设计', comp: '串联校正设计', lab: '物理系统仿真', examples: '', help: '' }
++
++/** 报告中的指标表：数值来自与界面相同的计算接口 */
++async function metrics(m: ModuleId, p: Project): Promise<[string, string][]> {
++  const u = (v: any, s: string) => (v == null ? '—' : `${fmt(v)} ${s}`.trim())
++  const { system } = p
++  if (m === 'time') {
++    const { effective } = await import('../store/project')
++    const q = effective(p, 'time')
++    const r = (await api('/time', { systems: [{ name: '', system: q.system, loop: q.time.loop }], options: q.time })).items[0]
++    const a: [string, string][] = [['闭环稳定性', r.stability.text], ['稳态值', u(r.steady, '')]]
++    if (r.metrics) a.push(['超调量 σ%', u(r.metrics.overshoot, '%')], ['峰值时间 tp', u(r.metrics.peak_time, 's')], ['上升时间 tr', u(r.metrics.rise_time, 's')], [`调节时间 ts（±${q.time.band * 100}%）`, u(r.metrics.settling, 's')])
++    return a
++  }
++  if (m === 'bode' || m === 'nyquist') {
++    const r = await api('/bode', { system, target: 'open' })
++    const g = r.margins
++    return [['闭环稳定性', r.stability.text], ['截止频率 ωc', u(g.wc, 'rad/s')], ['相位裕度 γ', u(g.pm, '°')], ['相位交叉频率 ωx', u(g.wg, 'rad/s')], ['幅值裕度 h', g.gm == null ? '∞' : `${fmt(g.gm)}（${fmt(g.gm_db)} dB）`]]
++  }
++  if (m === 'pid') {
++    const r = (await api('/pid/simulate', { system, runs: [{ name: '', c: p.pid.c }], options: p.pid.opt })).runs[0]
++    const c = p.pid.c
++    return [['控制器参数', `Kp=${fmt(c.kp)}，Ki=${fmt(c.ki)}，Kd=${fmt(c.kd)}`], ['闭环稳定性', r.stability.text], ['超调量 σ%', u(r.metrics.overshoot, '%')], ['上升时间', u(r.metrics.rise_time, 's')], ['调节时间', u(r.metrics.settling, 's')], ['末段平均误差', u(r.metrics.ess, '')], ['ITAE', u(r.metrics.itae, '')]]
++  }
++  if (m === 'comp') {
++    const r = await api('/comp', { system, spec: p.comp })
++    const two = (k: string, s: string) => `${u(r.before[k], s)}　→　${r.after ? u(r.after[k], s) : '—'}`
++    return [['截止频率 ωc（校正前后）', two('wc', 'rad/s')], ['相位裕度 γ（校正前后）', two('pm', '°')], ['超调量（校正前后）', two('overshoot', '%')], ['调节时间（校正前后）', two('settling', 's')]]
++  }
++  if (m === 'rlocus') {
++    const r = await api('/tf/analyze', { system })
++    return [['闭环稳定性', r.stability.text]]
++  }
++  return []
++}
++
++function Report() {
++  const st = useProject()
++  const m = useUi((s) => s.module)
++  const [charts] = useState(listCharts)
++  const [sel, setSel] = useState(charts.map((c) => c.id))
++  const saved = useMemo(() => { try { return JSON.parse(localStorage.getItem('controllab-report') || '{}') } catch { return {} } }, [])
++  const [v, setV] = useState({ title: '自动控制原理实验报告', project: MODNAME[m] || st.name, author: saved.author ?? '', student_id: saved.student_id ?? '', class_name: saved.class_name ?? '', date: new Date().toLocaleDateString('sv'), purpose: '', notes: '' })
++  const [src, setSrc] = useState<'example' | 'current' | 'none'>(st.exampleId !== null ? 'example' : MODNAME[m] ? 'current' : 'none')
++  const [pit, setPit] = useState(true)
++  const [busy, setBusy] = useState('')
++  const [doc, setDoc] = useState<{ sol: Solution | null; metrics: [string, string][]; figures: { png: string; caption: string }[] } | null>(null)
++  const set = (k: string) => (e: any) => setV({ ...v, [k]: e.target.value })
++  const collect = async () => {
++    localStorage.setItem('controllab-report', JSON.stringify({ author: v.author, student_id: v.student_id, class_name: v.class_name }))
++    const sol: Solution | null = src === 'none' ? null : await api(src === 'example' ? `/examples/${st.exampleId}/solution` : `/teach/${m}`, src === 'example' ? undefined : teachBody(st.p, m))
++    const figures = await withLight(true, async () => {
++      const o = []
++      for (const c of charts.filter((c) => sel.includes(c.id))) o.push({ png: await chartImage(c, 'png', 1000, 620, 2), caption: c.title })
++      return o
++    })
++    return { sol, metrics: await metrics(m, st.p), figures }
++  }
++  const word = async () => {
++    setBusy('word')
++    try {
++      const d = await collect()
++      const r = await fetch('/api/report/docx', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...v, solution: d.sol, metrics: d.metrics, figures: d.figures, include_pitfalls: pit }) })
++      if (!r.ok) throw new Error((await r.json().catch(() => null))?.error ?? '生成失败')
++      download(await r.blob(), safeName(`${v.title}_${v.project}`) + '.docx')
++      toast('ok', 'Word 报告已生成')
++    } catch (e) {
++      toast('error', (e as Error).message)
++    } finally {
++      setBusy('')
++    }
++  }
++  const pdf = async () => {
++    setBusy('pdf')
++    try {
++      setDoc(await collect())
++      await document.fonts.ready
++      await new Promise((r) => setTimeout(r, 400))
++      const t = document.title
++      document.title = safeName(`${v.title}_${v.project}`)
++      window.print()
++      document.title = t
++    } catch (e) {
++      toast('error', (e as Error).message)
++    } finally {
++      setBusy('')
++    }
++  }
++  const F = (k: keyof typeof v, t: string, type = 'text') => <label className="block text-sm text-ink2">{t}<input type={type} className={input + ' mt-0.5'} value={v[k]} onChange={set(k)} /></label>
++  return (
++    <Dialog title="生成实验报告" onClose={close} width="42rem" footer={<>
++      <Button disabled={!!busy} onClick={() => void pdf()}>{busy === 'pdf' ? '正在排版…' : '打印或另存为 PDF'}</Button>
++      <Button kind="primary" disabled={!!busy} onClick={() => void word()}>{busy === 'word' ? '正在生成…' : '导出 Word 文档'}</Button>
++    </>}>
++      <div className="grid gap-3 sm:grid-cols-2">
++        {F('title', '报告标题')}{F('project', '实验项目')}{F('author', '姓名')}{F('student_id', '学号')}{F('class_name', '班级')}{F('date', '日期', 'date')}
++      </div>
++      <label className="mt-3 block text-sm text-ink2">实验目的（可留空）<textarea rows={2} className={input + ' mt-0.5 h-auto py-1.5'} value={v.purpose} onChange={set('purpose')} /></label>
++      <label className="mt-3 block text-sm text-ink2">实验分析与思考（可留空）<textarea rows={3} className={input + ' mt-0.5 h-auto py-1.5'} value={v.notes} onChange={set('notes')} /></label>
++      <div className="mt-3 grid gap-3 sm:grid-cols-2">
++        <div>
++          <div className="text-sm text-ink2">解题过程</div>
++          <Segmented value={src} onChange={setSrc} options={[{ v: 'example', t: '例题解答', d: st.exampleId === null }, { v: 'current', t: '当前参数', d: !MODNAME[m] }, { v: 'none', t: '不包含' }]} />
++          <Check on={pit} onChange={setPit}>包含易错点</Check>
++        </div>
++        <div><div className="text-sm text-ink2">插入图像</div>{charts.length ? charts.map((c) => <Check key={c.id} on={sel.includes(c.id)} onChange={(x) => setSel(x ? [...sel, c.id] : sel.filter((q) => q !== c.id))}>{c.title}</Check>) : <p className="text-sm text-ink3">当前页面没有图表</p>}</div>
++      </div>
++      {src === 'example' && <div className="mt-3"><Notice>将使用例题 {st.exampleId} 的标准解答。若已修改参数，请改选“当前参数”。</Notice></div>}
++      {doc && createPortal(<PrintDoc v={v} d={doc} pit={pit} />, document.getElementById('print-root')!)}
++    </Dialog>
++  )
++}
++
++function PrintDoc({ v, d, pit }: { v: any; d: { sol: Solution | null; metrics: [string, string][]; figures: { png: string; caption: string }[] }; pit: boolean }) {
++  const H = ({ children }: { children: string }) => <h2 className="mt-5 mb-1 text-[1.15em] font-bold">{children}</h2>
++  return (
++    <div className="leading-relaxed">
++      <h1 className="mb-3 text-center text-[1.7em] font-bold">{v.title}</h1>
++      <table className="w-full border-collapse"><tbody>{[['实验项目', v.project], ['姓名', v.author], ['学号', v.student_id], ['班级', v.class_name], ['日期', v.date]].map(([a, b]) => <tr key={a}><th className="w-28 border border-line2 px-2 py-1 text-left">{a}</th><td className="border border-line2 px-2 py-1">{b}</td></tr>)}</tbody></table>
++      {v.purpose && <><H>实验目的</H><p className="whitespace-pre-wrap">{v.purpose}</p></>}
++      {d.sol && <><H>分析与计算过程</H><Paper sol={pit ? d.sol : { ...d.sol, pitfalls: [] }} /></>}
++      {d.metrics.length > 0 && <><H>性能指标</H><table className="w-full border-collapse"><tbody>{d.metrics.map(([a, b]) => <tr key={a}><td className="border border-line2 px-2 py-1"><Rich text={a} /></td><td className="border border-line2 px-2 py-1">{b}</td></tr>)}</tbody></table></>}
++      {d.figures.length > 0 && <><H>仿真曲线</H>{d.figures.map((f, i) => <figure key={i} className="avoid-break my-3 text-center"><img src={f.png} alt={f.caption} className="mx-auto w-full" /><figcaption className="text-[0.9em]">图 {i + 1}　{f.caption}</figcaption></figure>)}</>}
++      {v.notes && <><H>实验分析与思考</H><p className="whitespace-pre-wrap">{v.notes}</p></>}
++    </div>
++  )
++}
++
++function Settings() {
++  const ui = useUi()
++  return (
++    <Dialog title="设置" onClose={close} width="28rem">
++      <div className="space-y-3">
++        <Field label="主题"><Segmented value={ui.theme} onChange={(theme) => ui.set({ theme })} options={[{ v: 'light', t: '浅色' }, { v: 'dark', t: '深色' }, { v: 'system', t: '跟随系统' }]} /></Field>
++        <Field label="界面缩放" hint="同时调整文字、按钮和图表字号"><Segmented value={ui.scale} onChange={(scale) => ui.set({ scale })} options={[0.9, 1, 1.15, 1.3, 1.5, 1.75].map((v) => ({ v, t: `${Math.round(v * 100)}%` }))} /></Field>
++        <Field label="面板布局"><Button onClick={() => ui.set({ rightW: 320, bottomH: 250, rightOpen: true, bottomOpen: false, nav: true })}>恢复默认</Button></Field>
++        <p className="text-xs text-ink3">在 2K 或 4K 显示器上如果觉得文字偏小，可把界面缩放调到 115% 以上。</p>
++      </div>
++    </Dialog>
++  )
++}
++
++export function Dialogs() {
++  const d = useUi((s) => s.dialog)
++  if (d === 'save') return <SaveDialog />
++  if (d === 'projects') return <Projects />
++  if (d === 'history') return <History />
++  if (d === 'export') return <Export />
++  if (d === 'report') return <Report />
++  if (d === 'settings') return <Settings />
++  if (d === 'keys') return <Dialog title="键盘快捷键" onClose={close} width="28rem">{KEYS.map(([a, b]) => <Field key={a} label={b}><kbd className="font-sans text-sm text-ink">{a}</kbd></Field>)}</Dialog>
++  return null
++}
+diff --git a/frontend/src/shell/keys.ts b/frontend/src/shell/keys.ts
+new file mode 100644
+index 0000000..c390182
+--- /dev/null
++++ b/frontend/src/shell/keys.ts
+@@ -0,0 +1,16 @@
++export const KEYS: [string, string][] = [
++  ['Ctrl + S', '保存项目'],
++  ['Ctrl + O', '打开项目'],
++  ['Ctrl + Z', '撤销'],
++  ['Ctrl + Y 或 Ctrl + Shift + Z', '重做'],
++  ['Ctrl + E', '导出图像与数据'],
++  ['Ctrl + P', '生成实验报告'],
++  ['Alt + 1 至 Alt + 9', '切换到第 1 至第 9 个模块'],
++  ['Alt + T', '切换工程仿真与教学解题'],
++  ['Ctrl + J', '展开或收起计算过程'],
++  ['Ctrl + \\', '显示或隐藏参数面板'],
++  ['F9', '进入或退出全屏演示'],
++  ['空格 或 →', '教学解题：下一步'],
++  ['←', '教学解题：上一步'],
++  ['F1', '打开帮助'],
++]
+diff --git a/frontend/src/store/project.ts b/frontend/src/store/project.ts
+index 0a6020c..565d338 100644
+--- a/frontend/src/store/project.ts
++++ b/frontend/src/store/project.ts
+@@ -46,6 +46,20 @@ export function merge<T>(a: T, b: any): T {
+   return out
+ }
+ 
++/** 校验外部数据（导入文件、自动保存）：类型与默认项目不符的字段一律丢弃 */
++export function sanitize(def: any, x: any, key = ''): any {
++  if (key === 'params' || key === 'ranges' || key === 'ref') return isObj(x) ? x : undefined
++  if (Array.isArray(def)) return Array.isArray(x) ? x : undefined
++  if (isObj(def)) {
++    if (!isObj(x)) return undefined
++    const o: any = {}
++    for (const k of Object.keys(def)) if (k in x) o[k] = sanitize(def[k], x[k], k)
++    return o
++  }
++  if (def === null) return x === null || ['number', 'string'].includes(typeof x) || Array.isArray(x) ? x : undefined
++  return typeof x === typeof def ? x : undefined
++}
++
+ interface St {
+   p: Project
+   name: string
+diff --git a/frontend/tsconfig.app.json b/frontend/tsconfig.app.json
+index 6830b6f..4971bc8 100644
+--- a/frontend/tsconfig.app.json
++++ b/frontend/tsconfig.app.json
+@@ -19,7 +19,6 @@
+     /* Linting */
+     "noUnusedLocals": true,
+     "noUnusedParameters": true,
+-    "erasableSyntaxOnly": true,
+     "noFallthroughCasesInSwitch": true
+   },
+   "include": ["src"]
+diff --git a/frontend/tsconfig.node.json b/frontend/tsconfig.node.json
+index 8455dcb..8b471a2 100644
+--- a/frontend/tsconfig.node.json
++++ b/frontend/tsconfig.node.json
+@@ -16,7 +16,6 @@
+     /* Linting */
+     "noUnusedLocals": true,
+     "noUnusedParameters": true,
+-    "erasableSyntaxOnly": true,
+     "noFallthroughCasesInSwitch": true
+   },
+   "include": ["vite.config.ts"]
+diff --git a/scripts/make_lab_fixtures.py b/scripts/make_lab_fixtures.py
+new file mode 100644
+index 0000000..d277b0b
+--- /dev/null
++++ b/scripts/make_lab_fixtures.py
+@@ -0,0 +1,28 @@
++"""生成 3D 实验室物理引擎的参考解（SciPy DOP853），供 frontend/src/lab/engine.test.ts 校验。
++
++用法：在 backend 目录执行 .venv/Scripts/python ../scripts/make_lab_fixtures.py
++"""
++import json
++import math
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "backend"))
++from app.core import lab  # noqa: E402
++
++K = [-10, -12.29, -79.77, -18.94]
++CASES = [
++    ("pendulum", {}, [0, 0, 0.3, 0], "zero", lambda t, x: 0.0, 3),
++    ("pendulum", {"l": 0.7, "m": 0.4, "b": 0.5}, [0.2, 0, 2.5, 1], "sin", lambda t, x: 5 * math.sin(3 * t), 4),
++    ("motor", {}, [0, 0], "const", lambda t, x: 12.0, 1),
++    ("msd", {}, [0.5, -1], "sin", lambda t, x: 5 * math.sin(3 * t), 6),
++    ("tank", {}, [0.4], "const", lambda t, x: 12.0, 200),
++    ("ballbeam", {}, [0.2, 0, 0.05, 0], "small", lambda t, x: 0.1 * math.sin(3 * t), 2),
++]
++out = []
++for kind, p, x0, u, f, T in CASES:
++    t, y = lab.reference(kind, p, x0, f, T, 11)
++    out.append({"kind": kind, "params": p, "x0": x0, "u": u, "t": t.tolist(), "x": y.T.tolist()})
++(ROOT / "frontend/src/lab/fixtures.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
++print("已写入", len(out), "组参考解")

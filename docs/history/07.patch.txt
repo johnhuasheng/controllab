@@ -1,0 +1,596 @@
+commit aa0d27a67bc42ebc6f29f8a00024b25f37e4195b
+Date: 2026-12-23T02:34:04+00:00
+
+feat: 1.0.2 两级超前与增益联合校正，补全教学内容
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GhTnpBpiqFecARdZTaDhE8
+
+---
+ PROGRESS.md                          |  17 +++-
+ backend/app/__init__.py              |   2 +-
+ backend/app/core/compensator.py      | 174 ++++++++++++++++++++++++++---------
+ backend/app/core/pid.py              |   2 +-
+ backend/app/main.py                  |   8 +-
+ backend/app/teach/comp.py            |  39 ++++++--
+ backend/app/teach/timedomain.py      |   4 +
+ backend/tests/test_comp_ext.py       |  61 ++++++++++++
+ backend/tests/test_routh_pid_comp.py |   2 +-
+ frontend/e2e/check.mjs               |   6 ++
+ frontend/package.json                |   2 +-
+ frontend/src/modules/comp.tsx        |   8 +-
+ frontend/src/modules/help.tsx        |   2 +-
+ frontend/src/modules/pid.tsx         |   6 +-
+ 14 files changed, 263 insertions(+), 70 deletions(-)
+
+diff --git a/PROGRESS.md b/PROGRESS.md
+index 0495bc1..a2e73c1 100644
+--- a/PROGRESS.md
++++ b/PROGRESS.md
+@@ -1,6 +1,6 @@
+ # 开发进度
+ 
+-版本 1.0.1，2026-12-22
++版本 1.0.2，2026-12-23
+ 
+ ## 已完成
+ 
+@@ -16,10 +16,10 @@
+ 
+ | 项目 | 结果 |
+ | --- | --- |
+-| 后端单元测试 | 189 项通过（含与解析解、python-control、SciPy 的对照） |
++| 后端单元测试 | 198 项通过（含与解析解、python-control、SciPy 的对照） |
+ | 物理引擎测试 | 13 项通过 |
+ | 类型检查与构建 | 通过 |
+-| 浏览器端到端 | 全部通过：11 个页面点击遍历、9 个教学模式、26 项主流程 |
++| 浏览器端到端 | 全部通过：11 个页面点击遍历、9 个教学模式、28 项主流程 |
+ | 截图检查 | 1080P、2K、4K、手机宽度，浅色与深色 |
+ | Windows 脚本 | 在 Wine 9 中用 Windows 版 Python 3.13 运行，路径含中文和空格，主流程通过 |
+ 
+@@ -35,9 +35,18 @@ Windows 11 家庭版、RTX 4070 Laptop、Edge、Word 16，2026-12-22。
+ 
+ 1.0.1 据此修复：去掉图表工具栏的联网分享按钮；根轨迹与奈奎斯特图的方向箭头在部分系统下不显示；根轨迹报告补全性能指标、去掉重复的范围说明；日志记录启动与退出原因；检测到不同版本正在运行时改用其他端口。
+ 
++## 需求复查（1.0.2）
++
++逐条核对原始需求，功能条目齐全。用约 400 个随机系统对照 python-control 与直接求根：稳定性、稳态值、裕度、奈奎斯特圈数、根轨迹稳定范围、劳斯变号数与参数范围、PID 响应均一致，没有接口崩溃。据此修复：
++
++- 串联校正支持两级超前；给出截止频率要求时可同时确定附加增益。此前这些情况会直接判为不可行。
++- “并入系统”按钮支持系数和零极点输入方式。
++- 教学模式在系统不稳定、自定义输入时补上所用公式与易错点。
++- PID 闭环发散时不再显示无意义的稳态误差与 ITAE。
++
+ ## 尚未验证
+ 
+-- 1.0.1 只在 Linux 与 Wine 中测试，没有再到真实 Windows 上运行。
++- 1.0.1 和 1.0.2 只在 Linux 与 Wine 中测试，没有再到真实 Windows 上运行。
+ - 1.0.0 实测中有一次服务中途退出，原因未查明，可能是启动窗口被关闭；1.0.1 起日志会记录原因。
+ - 双击时的 SmartScreen 提示、Microsoft Word 窗口内的直接查看。
+ 
+diff --git a/backend/app/__init__.py b/backend/app/__init__.py
+index 5c4105c..7863915 100644
+--- a/backend/app/__init__.py
++++ b/backend/app/__init__.py
+@@ -1 +1 @@
+-__version__ = "1.0.1"
++__version__ = "1.0.2"
+diff --git a/backend/app/core/compensator.py b/backend/app/core/compensator.py
+index 2775b92..b3e7c11 100644
+--- a/backend/app/core/compensator.py
++++ b/backend/app/core/compensator.py
+@@ -141,77 +141,159 @@ def design(sys: System, spec: dict) -> dict:
+     if not 0 < pm < 90:
+         raise Infeasible("期望相位裕度应在 0°–90° 之间", log)
+     wc_t = float(spec.get("wc") or 0) or None
+-    if mg["wc"] is None:
+-        raise Infeasible("开环幅频特性不穿越 0 dB 线，不存在截止频率，请先提高开环增益（给出稳态误差要求）", log)
++    if mg["wc"] is None and not (wc_t and method in ("lead", "auto")):
++        raise Infeasible("开环幅频特性不穿越 0 dB 线，不存在截止频率，需要先提高开环增益。请给出稳态误差要求，或给出截止频率要求并选用超前校正", log)
+     log.append({"id": "uncomp", "wc": mg["wc"], "pm": mg["pm"], "gm_db": mg["gm_db"], "wg": mg["wg"]})
+     ctx = dict(sys=sys, n=kn, d=d, fs=fs, mg=mg, pm=pm, wc_t=wc_t, gm=spec.get("gm_db"), log=log, Kc=ge["Kc"], spec=spec, base=base)
+-    if mg["pm"] >= pm and (wc_t is None or mg["wc"] >= wc_t * 0.999) and method == "auto":
++    if method == "auto" and mg["wc"] is not None and mg["pm"] >= pm and (wc_t is None or mg["wc"] >= wc_t * 0.999):
+         log.append({"id": "enough"})
+         return finish(base, (P.frac(ge["Kc"]),), (P.frac(1),), spec, log, "gain", ge)
+     if method == "auto":
+         errs = []
+-        for m in ("lead", "lag", "laglead"):
++        for m in ("lead", "lag", "laglead", "lead2") if mg["wc"] is not None else ("lead", "lead2"):
+             ctx["log"] = list(log)
+             try:
+-                r = METHODS[m](ctx)
++                r = {"lead": design_lead1, "lead2": design_lead2}.get(m, METHODS.get(m))(ctx)
+                 if all(c["ok"] for c in r["checks"]):
+-                    r["log"].insert(0, {"id": "auto", "chosen": m, "rejected": errs})
++                    r["log"].insert(0, {"id": "auto", "chosen": "gain" if r["method"] == "gain" else m, "rejected": errs})
+                     return r
+                 errs.append((m, "校验后有指标未达到"))
+             except Infeasible as e:
+                 errs.append((m, e.message))
+-        nm = {"lead": "超前", "lag": "滞后", "laglead": "滞后-超前"}
+-        raise Infeasible("三种校正方式都不能满足指标。" + "；".join(f"{nm[m]}：{t}" for m, t in errs), log)
++        nm = {"lead": "超前", "lag": "滞后", "laglead": "滞后-超前", "lead2": "两级超前"}
++        raise Infeasible("各种校正方式都不能满足指标。" + "；".join(f"{nm[m]}：{t}" for m, t in errs), log)
+     if method not in METHODS:
+         raise ControlLabError("未知的校正方式")
+     return METHODS[method](ctx)
+ 
+ 
+-def design_lead(x) -> dict:
+-    fs, mg, pm, wc_t, log = x["fs"], x["mg"], x["pm"], x["wc_t"], x["log"]
+-    if mg["pm"] >= pm and (wc_t is None or mg["wc"] >= wc_t):
+-        raise Infeasible(f"原系统相位裕度 {mg['pm']:.1f}° 已不低于要求的 {pm:g}°，且截止频率满足要求，不需要超前校正", log)
++def _a_of(phm: float) -> float:
++    """最大超前角 φm（度）对应的分度系数 a。"""
++    q = math.sin(math.radians(phm))
++    return (1 + q) / (1 - q)
++
++
++def _lead_finish(x, log, a, wm, stages=1, extra=1.0):
++    """由 a、ωm 求时间常数并校验。extra 为在 Kc 之外再附加的增益。"""
++    T = 1 / (wm * math.sqrt(a))
++    cn, cd = _lead_tf(a, T)
++    log.append({"id": "lead_T", "a": a, "wm": wm, "T": T, "aT": a * T, "stages": stages})
++    if stages == 2:
++        cn, cd = P.mul(cn, cn), P.mul(cd, cd)
++    kc = x["Kc"] if extra == 1.0 else _sig(x["Kc"] * extra)
++    return finish(x["base"], P.scale(cn, kc), cd, x["spec"], log, "lead", {"a": a, "T": T, "wm": wm, "Kc": kc, "stages": stages})
++
++
++def _lead_fixed(x, log, stages) -> dict:
++    """开环增益不变，由 stages 级相同的超前网络满足指标。"""
++    fs, mg, pm, wc_t = x["fs"], x["mg"], x["pm"], x["wc_t"]
++    if mg["wc"] is None:
++        raise Infeasible("开环幅频特性不穿越 0 dB 线，不存在截止频率，需要同时提高开环增益", log)
++    nm = "两级超前网络" if stages == 2 else "超前网络"
+     if wc_t:
+-        if wc_t <= mg["wc"]:
+-            raise Infeasible(f"要求的截止频率 {wc_t:g} rad/s 低于原系统的 {mg['wc']:.3g} rad/s。超前校正只会提高截止频率，请改用滞后校正", log)
+         L = float(total_mag(fs, wc_t))
+-        a = 10 ** (-L / 10)
+-        phm = math.degrees(math.asin((a - 1) / (a + 1)))
++        a = 10 ** (-L / 10 / stages)
++        ph1 = math.degrees(math.asin((a - 1) / (a + 1)))
++        phm = ph1 * stages
+         g0 = 180 + float(total_phase(fs, wc_t))
+-        log.append({"id": "lead_wc", "wm": wc_t, "L": L, "a": a, "phm": phm, "g0": g0, "pm": g0 + phm})
++        log.append({"id": "lead_wc", "wm": wc_t, "L": L, "a": a, "phm": phm, "ph1": ph1, "g0": g0, "pm": g0 + phm, "stages": stages})
+         if g0 + phm < pm - 0.05:
+-            raise Infeasible(f"按 ωc={wc_t:g} rad/s 设计时，a={a:.3g}，超前网络最多提供 {phm:.1f}°，而原系统在该频率处的相位裕度为 {g0:.1f}°，"
++            raise Infeasible(f"按 ωc={wc_t:g} rad/s 设计时，a={a:.3g}，{nm}最多提供 {phm:.1f}°，而原系统在该频率处的相位裕度为 {g0:.1f}°，"
+                              f"校正后只有 {g0 + phm:.1f}°，达不到 {pm:g}°。可适当提高 ωc、降低相位裕度要求，或改用滞后-超前校正", log)
+         if a > 20:
+-            raise Infeasible(f"所需分度系数 a={a:.3g} 过大（工程上一般不超过 20），会严重放大高频噪声。请降低 ωc 要求或采用两级超前校正", log)
+-        wm = wc_t
+-    else:
+-        eps, tries, hit = 5.0, [], None
+-        while eps <= 60:
+-            phm = pm - mg["pm"] + eps
+-            if phm >= 65:
++            raise Infeasible(f"所需分度系数 a={a:.3g} 过大（工程上一般不超过 20），会严重放大高频噪声。请降低 ωc 要求", log)
++        return _lead_finish(x, log, a, wc_t, stages)
++    lim = 65 * stages - (10 if stages == 2 else 0)
++    eps, tries, hit = 5.0 * stages, [], None
++    while eps <= 60 * stages:
++        phm = pm - mg["pm"] + eps
++        if phm >= lim:
++            break
++        if phm > 0:
++            a = _a_of(phm / stages)
++            wm = _solve_mag(fs, -10 * stages * math.log10(a), mg["wc"])
++            got = 180 + float(total_phase(fs, wm)) + phm
++            tries.append({"eps": eps, "phm": phm, "a": a, "wm": wm, "pm": got})
++            if got >= pm:
++                hit = tries[-1]
+                 break
+-            if phm > 0:
+-                a = (1 + math.sin(math.radians(phm))) / (1 - math.sin(math.radians(phm)))
+-                wm = _solve_mag(fs, -10 * math.log10(a), mg["wc"])
+-                got = 180 + float(total_phase(fs, wm)) + phm
+-                tries.append({"eps": eps, "phm": phm, "a": a, "wm": wm, "pm": got})
+-                if got >= pm:
+-                    hit = tries[-1]
+-                    break
+-            eps += 1.0 if eps < 15 else 2.5
+-        # 教材惯例先取 ε=5°，不满足时再加大；log 保存首次与最终两次
+-        log.append({"id": "lead_pm", "g0": mg["pm"], "target": pm, "tries": [tries[0], tries[-1]] if len(tries) > 1 else tries,
+-                    "count": len(tries)})
+-        if not hit:
+-            best = max(tries, key=lambda q: q["pm"])["pm"] if tries else mg["pm"]
+-            raise Infeasible(f"需要的超前角已超过 65°，单级超前网络无法实现（尝试范围内最好只能达到 {best:.1f}°）。原因是原系统在截止频率附近相角下降过快，"
+-                             "超前网络带来的截止频率右移抵消了补偿。可改用滞后校正、滞后-超前校正或两级超前", log)
+-        a, wm = hit["a"], hit["wm"]
+-    T = 1 / (wm * math.sqrt(a))
+-    cn, cd = _lead_tf(a, T)
+-    log.append({"id": "lead_T", "a": a, "wm": wm, "T": T, "aT": a * T})
+-    return finish(x["base"], P.scale(cn, x["Kc"]), cd, x["spec"], log, "lead", {"a": a, "T": T, "wm": wm, "Kc": x["Kc"]})
++        eps += 1.0 if eps < 15 else 2.5
++    # 教材惯例先取 ε=5°，不满足时再加大；log 保存首次与最终两次
++    log.append({"id": "lead_pm", "g0": mg["pm"], "target": pm, "tries": [tries[0], tries[-1]] if len(tries) > 1 else tries,
++                "count": len(tries), "stages": stages})
++    if not hit:
++        best = max(tries, key=lambda q: q["pm"])["pm"] if tries else mg["pm"]
++        raise Infeasible(f"需要的超前角已超过 {lim}°，{'两级' if stages == 2 else '单级'}超前网络无法实现（尝试范围内最好只能达到 {best:.1f}°）。原因是原系统在截止频率附近相角下降过快，"
++                         "超前网络带来的截止频率右移抵消了补偿。可改用滞后校正或滞后-超前校正", log)
++    return _lead_finish(x, log, hit["a"], hit["wm"], stages)
++
++
++def _lead_free(x, log, stages) -> dict:
++    """允许同时调整开环增益：截止频率取要求值，由相位裕度定 a，再由幅值条件定增益。"""
++    fs, pm, wc = x["fs"], x["pm"], x["wc_t"]
++    if not wc:
++        raise Infeasible("没有给出截止频率要求，不能确定附加增益", log)
++    g0 = 180 + float(total_phase(fs, wc))
++    phm = pm - g0 + 1.0  # 留 1° 余量
++    L = float(total_mag(fs, wc))
++    lim = 65 if stages == 1 else 120
++    if phm >= lim:
++        raise Infeasible(f"在 {wc:g} rad/s 处需要 {phm:.1f}° 的超前角，超过{'单级' if stages == 1 else '两级'}超前网络的实际能力（约 {lim}°）。请降低截止频率或相位裕度要求", log)
++    if phm <= 0:
++        stages, phm, a = 0, 0.0, 1.0
++    else:
++        a = _a_of(phm / stages)
++    k = 10 ** (-(L + 10 * stages * math.log10(a)) / 20)
++    if k < 1 and x["spec"].get("error_kind", "none") != "none" and x["spec"].get("error_value"):
++        raise Infeasible(f"要使截止频率为 {wc:g} rad/s，需把开环增益降为 {k:.3g} 倍，这会破坏稳态误差要求", log)
++    log.append({"id": "free", "wc": wc, "g0": g0, "phm": phm, "ph1": phm / stages if stages else 0.0, "a": a, "L": L, "k": k, "stages": stages, "target": pm})
++    if stages == 0:
++        kc = _sig(x["Kc"] * k)
++        return finish(x["base"], (P.frac(kc),), (P.frac(1),), x["spec"], log, "gain", {"Kc": kc})
++    return _lead_finish(x, log, a, wc, stages, k)
++
++
++def _lead_need(x) -> None:
++    mg, pm, wc_t, log = x["mg"], x["pm"], x["wc_t"], x["log"]
++    if mg["wc"] is None:
++        return
++    if mg["pm"] >= pm and (wc_t is None or mg["wc"] >= wc_t):
++        raise Infeasible(f"原系统相位裕度 {mg['pm']:.1f}° 已不低于要求的 {pm:g}°，且截止频率满足要求，不需要超前校正", log)
++    if wc_t and wc_t <= mg["wc"]:
++        raise Infeasible(f"要求的截止频率 {wc_t:g} rad/s 低于原系统的 {mg['wc']:.3g} rad/s。超前校正只会提高截止频率，请改用滞后校正", log)
++
++
++def _first_ok(x, plans) -> dict:
++    """依次尝试各方案，返回第一个全部达标的；都不达标时返回第一个可算出的结果或报告最初的原因。"""
++    _lead_need(x)
++    first, err = None, None
++    for f, stages in plans:
++        log = list(x["log"])
++        if err:
++            log.append({"id": "retry", "why": err.message, "how": "free" if f is _lead_free else "two", "stages": stages})
++        try:
++            r = f(x, log, stages)
++        except Infeasible as e:
++            err = err or e
++            continue
++        if all(c["ok"] for c in r["checks"]):
++            return r
++        first = first or r
++    if first:
++        return first
++    raise err
++
++
++def design_lead1(x) -> dict:
++    return _first_ok(x, [(_lead_fixed, 1), (_lead_free, 1)])
++
++
++def design_lead2(x) -> dict:
++    return _first_ok(x, [(_lead_fixed, 2), (_lead_free, 2)])
++
++
++def design_lead(x) -> dict:
++    return _first_ok(x, [(_lead_fixed, 1), (_lead_free, 1), (_lead_fixed, 2), (_lead_free, 2)])
+ 
+ 
+ def design_lag(x) -> dict:
+diff --git a/backend/app/core/pid.py b/backend/app/core/pid.py
+index 97f5834..d738e2a 100644
+--- a/backend/app/core/pid.py
++++ b/backend/app/core/pid.py
+@@ -69,7 +69,7 @@ def simulate(sys: System, c: dict, opt: dict, N: int | None = None) -> dict:
+     if P.is_zero(gn):
+         raise ControlLabError("被控对象传递函数为零")
+     if P.deg(gn) >= P.deg(gd):
+-        raise ControlLabError("PID 仿真要求被控对象严格真有理（分子阶次低于分母阶次），请检查 G(s)")
++        raise ControlLabError("PID 仿真要求被控对象为严格真分式（分子阶次低于分母阶次），请检查 G(s)")
+     kp, ki, kd, nf = (float(c[k]) for k in ("kp", "ki", "kd", "n"))
+     A, B, C = _plant(gn, gd)
+     m = len(B)
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 1c31b68..5f70911 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -312,7 +312,13 @@ def comp(b: dict):
+         steps[k] = {"t": t, "y": np.clip(y, -1e3, 1e3)}
+     return ok({"feasible": feasible, "reason": reason, "w": w, "bode": bd, "step": steps, "before": r["before"], "after": r["after"], "checks": r["checks"], "method": r["method"], "params": r["params"],
+                "gc": F.bode_form(r["cn"], r["cd"], 5) if feasible else None, "g0": F.bode_form(r["n0"], r["d0"]), "g1": F.bode_form(r["n1"], r["d1"]) if feasible else None,
+-               "gcExpr": (_expr(r["cn"], r["cd"]) if feasible else None)})
++               "gcExpr": (_expr(r["cn"], r["cd"]) if feasible else None), "gExpr": _sym_expr(s.G)})
++
++
++def _sym_expr(rf) -> str:
++    """任意输入方式的开环传递函数转为表达式文本，参数保留为符号。"""
++    t = lambda p: str(p.as_expr()).replace("**", "^")
++    return f"({t(rf.n)})/({t(rf.d)})"
+ 
+ 
+ def _expr(n, d) -> str:
+diff --git a/backend/app/teach/comp.py b/backend/app/teach/comp.py
+index 1b20a6d..95c80ea 100644
+--- a/backend/app/teach/comp.py
++++ b/backend/app/teach/comp.py
+@@ -9,7 +9,7 @@ from ..core.system import System
+ from .base import N, Sol
+ from .tf import give_system
+ 
+-NAME = {"lead": "串联超前校正", "lag": "串联滞后校正", "laglead": "串联滞后-超前校正", "gain": "增益调整", "manual": "自定义串联校正", "auto": "串联校正"}
++NAME = {"lead": "串联超前校正", "lead2": "两级串联超前校正", "lag": "串联滞后校正", "laglead": "串联滞后-超前校正", "gain": "增益调整", "manual": "自定义串联校正", "auto": "串联校正"}
+ 
+ 
+ def solve(sys: System, spec: dict) -> dict:
+@@ -92,27 +92,54 @@ def _log(s: Sol, sys, log, spec):
+                 s.step("需附加增益", rf"K_c=\frac{{{N(g['need'])}}}{{{N(g['K0'])}}}={N(g['Kc'])}", "subst")
+             else:
+                 s.step("没有稳态误差要求，保持原开环增益不变。")
++        elif i == "uncomp" and g["wc"] is None:
++            s.sec("2. 校核未校正系统")
++            s.step("开环幅频特性始终低于 0 dB，不存在截止频率。要达到要求的截止频率，必须同时提高开环增益。")
+         elif i == "uncomp":
+             s.sec("2. 校核未校正系统")
+             s.step("截止频率与相位裕度", rf"\omega_{{c0}}={N(g['wc'])}\ \text{{rad/s}},\quad \gamma_0={N(g['pm'])}^\circ,\quad h_0={N(g['gm_db']) + chr(92) + ' ' + chr(92) + 'text{dB}' if g['gm_db'] is not None else chr(92) + 'infty'}")
+         elif i == "enough":
+             s.step("相位裕度和截止频率均已满足要求，不需要附加校正网络。", None, "result")
++        elif i == "retry":
++            s.sec("调整方案")
++            s.step(f"按原方案设计不可行：{g['why']}。", None)
++            two = "采用两级相同的超前网络串联" if g["stages"] == 2 else ""
++            free = "同时调整开环增益，使截止频率恰好等于要求值" if g["how"] == "free" else ""
++            s.step("改为" + "，并".join(q for q in (two, free) if q) + "。", None, "derive")
++        elif i == "free":
++            s.sec("3. 由截止频率与相位裕度确定 $a$ 和附加增益")
++            s.step(f"取 $\\omega_c''={N(g['wc'])}$ rad/s，原系统在该频率处", rf"L_0={N(g['L'])}\ \text{{dB}},\quad \gamma_0=180^\circ+\varphi_0={N(g['g0'])}^\circ")
++            if not g["stages"]:
++                s.step("该处相位裕度已满足要求，只需调整增益，令 $L_0+20\\lg K_c=0$", rf"K_c=10^{{{N(-g['L'])}/20}}={N(g['k'])}", "result")
++            else:
++                s.step("所需超前角（留 $1^\\circ$ 余量）", rf"\varphi={N(g['target'])}^\circ-({N(g['g0'])}^\circ)+1^\circ={N(g['phm'])}^\circ", "subst")
++                if g["stages"] == 2:
++                    s.step("两级各承担一半", rf"\varphi_m=\frac{{{N(g['phm'])}^\circ}}{{2}}={N(g['ph1'])}^\circ", "subst")
++                s.step("由 $\\varphi_m$ 求 $a$", rf"a=\frac{{1+\sin\varphi_m}}{{1-\sin\varphi_m}}={N(g['a'])}", "subst")
++                q = 10 * g["stages"]
++                s.step(f"令 $L_0(\\omega_c'')+{q}\\lg a+20\\lg K_c=0$，求附加增益", rf"K_c=10^{{-({N(g['L'])}+{N(q * math.log10(g['a']))})/20}}={N(g['k'])}", "subst")
+         elif i == "lead_pm":
+             s.sec("3. 确定超前角 $\\varphi_m$ 与 $a$")
++            two = g["stages"] == 2
+             for k, t in enumerate(g["tries"]):
+                 if k == 1:
+                     s.step(f"相位裕度不足，逐步增大补偿量 $\\varepsilon$（共试算 {g['count']} 次），取 $\\varepsilon={N(t['eps'])}^\\circ$ 重新计算。")
+-                s.step("所需最大超前角", rf"\varphi_m=\gamma^*-\gamma_0+\varepsilon={N(g['target'])}^\circ-({N(g['g0'])}^\circ)+{N(t['eps'])}^\circ={N(t['phm'])}^\circ", "subst")
++                s.step("两级共需提供的超前角" if two else "所需最大超前角", rf"{chr(92) + 'varphi' if two else chr(92) + 'varphi_m'}=\gamma^*-\gamma_0+\varepsilon={N(g['target'])}^\circ-({N(g['g0'])}^\circ)+{N(t['eps'])}^\circ={N(t['phm'])}^\circ", "subst")
++                if two:
++                    s.step("每级承担一半", rf"\varphi_m=\frac{{{N(t['phm'])}^\circ}}{{2}}={N(t['phm'] / 2)}^\circ", "subst")
+                 s.step("由 $\\varphi_m$ 求 $a$", rf"a=\frac{{1+\sin\varphi_m}}{{1-\sin\varphi_m}}={N(t['a'])}", "subst")
+-                s.step("取 $\\omega_m=\\omega_c''$，由 $L_0(\\omega_c'')=-10\\lg a$ 求新的截止频率", rf"L_0(\omega_c'')=-10\lg {N(t['a'])}={N(-10 * math.log10(t['a']))}\ \text{{dB}}\ \Rightarrow\ \omega_c''={N(t['wm'])}\ \text{{rad/s}}")
+-                s.step("验算相位裕度", rf"\gamma=180^\circ+\varphi_0(\omega_c'')+\varphi_m={N(t['pm'])}^\circ{chr(92) + 'ge' if t['pm'] >= g['target'] else '<'}{N(g['target'])}^\circ", "result")
++                s.step("取 $\\omega_m=\\omega_c''$，由 $L_0(\\omega_c'')=-" + str(10 * g["stages"]) + "\\lg a$ 求新的截止频率", rf"L_0(\omega_c'')=-{10 * g['stages']}\lg {N(t['a'])}={N(-10 * g['stages'] * math.log10(t['a']))}\ \text{{dB}}\ \Rightarrow\ \omega_c''={N(t['wm'])}\ \text{{rad/s}}")
++                s.step("验算相位裕度", rf"\gamma=180^\circ+\varphi_0(\omega_c'')+{'2' if two else ''}\varphi_m={N(t['pm'])}^\circ{chr(92) + 'ge' if t['pm'] >= g['target'] else '<'}{N(g['target'])}^\circ", "result")
+         elif i == "lead_wc":
+             s.sec("3. 由截止频率确定 $a$")
+             s.step(f"取 $\\omega_m=\\omega_c''={N(g['wm'])}$ rad/s，原系统在该频率处的幅值", rf"L_0({N(g['wm'])})={N(g['L'])}\ \text{{dB}}")
+-            s.step("令 $L_0(\\omega_c'')+10\\lg a=0$", rf"a=10^{{{N(-g['L'])}/10}}={N(g['a'])}", "subst")
+-            s.step("最大超前角与校正后相位裕度", rf"\varphi_m=\arcsin\frac{{a-1}}{{a+1}}={N(g['phm'])}^\circ,\quad \gamma={N(g['g0'])}^\circ+{N(g['phm'])}^\circ={N(g['pm'])}^\circ", "subst")
++            q = 10 * g["stages"]
++            s.step(f"令 $L_0(\\omega_c'')+{q}\\lg a=0$", rf"a=10^{{{N(-g['L'])}/{q}}}={N(g['a'])}", "subst")
++            s.step("最大超前角与校正后相位裕度", rf"\varphi_m=\arcsin\frac{{a-1}}{{a+1}}={N(g['ph1'])}^\circ,\quad \gamma={N(g['g0'])}^\circ+{N(g['phm'])}^\circ={N(g['pm'])}^\circ", "subst")
+         elif i == "lead_T":
+             s.sec("4. 确定时间常数 $T$")
++            if g["stages"] == 2:
++                s.step("两级网络参数相同", r"G_c(s)=K_c\left(\frac{1+aTs}{1+Ts}\right)^2")
+             s.step("由 $\\omega_m=\\dfrac{1}{T\\sqrt a}$", rf"T=\frac{{1}}{{{N(g['wm'])}\sqrt{{{N(g['a'])}}}}}={N(g['T'])}\ \text{{s}},\quad aT={N(g['aT'])}\ \text{{s}}", "subst")
+         elif i == "lag_wc":
+             s.sec("3. 选择校正后截止频率")
+diff --git a/backend/app/teach/timedomain.py b/backend/app/teach/timedomain.py
+index 7e47a4b..ac72daa 100644
+--- a/backend/app/teach/timedomain.py
++++ b/backend/app/teach/timedomain.py
+@@ -62,6 +62,7 @@ def _step(s: Sol, sys, n, d, r, closed):
+     bp = N(band * 100)
+     s.ask("最大超调量 $\\sigma\\%$、峰值时间 $t_p$、上升时间 $t_r$", f"$\\pm{bp}\\%$ 误差带下的调节时间 $t_s$", "稳态误差 $e_{ss}$")
+     if r["stability"]["state"] != "stable":
++        s.formula("线性系统稳定的充分必要条件", r"\operatorname{Re}(p_i)<0\quad(i=1,2,\dots,n)", "$p_i$ 为系统传递函数的全部极点")
+         s.sec("二、性能指标")
+         s.step("系统不稳定或临界稳定，阶跃响应不收敛到稳态值，超调量、调节时间、稳态误差等指标均无定义，不能套用公式计算。", None, "result")
+         s.ans(f"系统{r['stability']['text']}，暂态性能指标不存在。")
+@@ -243,6 +244,7 @@ def _other(s: Sol, sys, n, d, r, kind, rs, closed):
+         s.step("任意输入信号的响应由卷积积分给出，$g(t)$ 为系统的单位脉冲响应", rf"g(t)={time_expr(cn, cd) if P.deg(cn) < P.deg(cd) else chr(92) + 'text{含冲激项}'}", "derive")
+         s.step("对给定的 $r(t)$，用一阶保持离散化状态方程逐点递推求得响应曲线（见图）。", None, "result")
+         s.ans("响应曲线见图。")
++        s.pit("卷积积分只对线性定常系统、零初始条件成立；分段输入应写成阶跃、斜坡等信号的延时叠加，再分别求响应后相加。")
+         return
+     s.formula("输出响应", r"Y(s)=\Phi(s)R(s),\quad y(t)=\mathscr{L}^{-1}[Y(s)]")
+     s.sec("二、求响应表达式")
+@@ -261,6 +263,8 @@ def _other(s: Sol, sys, n, d, r, kind, rs, closed):
+     ex = time_expr(yn, yd)
+     s.step("拉氏反变换", rf"y(t)={ex}", "result")
+     s.ans(rf"$y(t)={ex}\quad(t\ge0)$")
++    if r["stability"]["state"] != "stable":
++        s.pit("系统不稳定或临界稳定时，终值定理和频率特性法都不能使用，此时不存在稳态误差或正弦稳态响应。")
+     stable = r["stability"]["state"] == "stable"
+     if kind == "impulse":
+         s.pit("脉冲响应是阶跃响应的导数，也是传递函数的拉氏反变换；其最大值不是超调量。")
+diff --git a/backend/tests/test_comp_ext.py b/backend/tests/test_comp_ext.py
+new file mode 100644
+index 0000000..8f2b2cb
+--- /dev/null
++++ b/backend/tests/test_comp_ext.py
+@@ -0,0 +1,61 @@
++"""截止频率要求下的增益联合设计与两级超前校正，用频率特性直接复核。"""
++import cmath
++import math
++
++import pytest
++from fastapi.testclient import TestClient
++
++from app.core import compensator as C
++from app.core import poly as P
++from app.core.system import System
++from app.main import app
++from app.teach import comp as teach
++
++CASES = [  # 对象、K、方式、γ、ωc、期望方式、期望级数
++    ("K/[s(s+25)]", 1, "lead", 45, 2, "gain", None),
++    ("K/[(s+1)(s+1)(s+25)]", 5, "auto", 45, 2, "gain", None),
++    ("K/[s(s+1)]", 1, "lead", 50, 5, "lead", 1),
++    ("K/[s(s+4)(s+0.5)]", 5, "auto", 60, 2, "lead", 2),
++    ("K/(s(0.1s+1)(0.2s+1))", 30, "lead", 40, None, "lead", 2),
++    ("K/[s*s*(s+1)]", 1, "lead", 30, None, "lead", 2),
++]
++
++
++@pytest.mark.parametrize("e,k,m,pm,wc,method,stages", CASES)
++def test_design(e, k, m, pm, wc, method, stages):
++    s = System.from_spec({"mode": "expr", "expr": e, "h": "1", "params": {"K": k}})
++    spec = {"method": m, "pm": pm, "wc": wc}
++    r = C.design(s, spec)
++    assert r["method"] == method and r["params"].get("stages") == stages
++    a = r["after"]
++    g = complex(P.val(r["n1"], 1j * a["wc"])) / complex(P.val(r["d1"], 1j * a["wc"]))
++    assert abs(g) == pytest.approx(1, abs=1e-6)
++    ph = math.degrees(cmath.phase(g))
++    assert (180 + ph) % 360 == pytest.approx(a["pm"], abs=1e-3) and a["pm"] >= pm - 0.05
++    if wc:
++        assert a["wc"] == pytest.approx(wc, rel=2e-3)
++    assert a["state"]["state"] == "stable" and all(c["ok"] for c in r["checks"])
++    t = teach.solve(s, spec)
++    assert t["answer"] and t["pitfalls"]
++
++
++def test_free_gain_respects_error_spec():
++    """降低增益会破坏稳态要求时必须判为不可行。"""
++    s = System.from_spec({"mode": "expr", "expr": "K/[s(s+2)(s+4)]", "h": "1", "params": {"K": 5}})
++    with pytest.raises(C.Infeasible):
++        C.design(s, {"method": "lead", "pm": 45, "wc": 3, "error_kind": "Kv", "error_value": 5})
++
++
++def test_plant_expr_for_all_input_modes():
++    api = TestClient(app)
++    for sysd in ({"mode": "coeff", "num": "K", "den": "1, 30, 0", "h": "1", "params": {"K": 400}},
++                 {"mode": "zpk", "zeros": "", "poles": "0, -1+2j, -1-2j", "gain": "K", "h": "1", "params": {"K": 4}}):
++        r = api.post("/api/comp", json={"system": sysd, "spec": {"method": "lead", "pm": 75}}).json()
++        a = api.post("/api/tf/analyze", json={"system": {"mode": "expr", "expr": r["gExpr"], "h": "1", "params": sysd["params"]}}).json()
++        b = api.post("/api/tf/analyze", json={"system": sysd}).json()
++        assert a["closedPoles"] == b["closedPoles"]
++
++
++def test_unstable_teaching_has_formula():
++    t = TestClient(app).post("/api/teach/time", json={"system": {"mode": "expr", "expr": "K/(s-1)", "h": "1", "params": {"K": 0.5}}}).json()
++    assert t["formulas"]
+diff --git a/backend/tests/test_routh_pid_comp.py b/backend/tests/test_routh_pid_comp.py
+index bc19c8f..cc78a1f 100644
+--- a/backend/tests/test_routh_pid_comp.py
++++ b/backend/tests/test_routh_pid_comp.py
+@@ -126,7 +126,7 @@ def test_lag_and_laglead():
+ 
+ 
+ @pytest.mark.parametrize("e,spec", [
+-    ("30/(s(0.1s+1)(0.2s+1))", dict(method="lead", pm=40)),
++    ("30/(s(0.1s+1)(0.2s+1))", dict(method="lead", pm=75)),
+     ("10/((s+1)(s+2))", dict(method="lead", pm=45, error_kind="ess_ramp", error_value=0.1)),
+     ("100/(s^2)", dict(method="lag", pm=45))])
+ def test_infeasible_explained(e, spec):
+diff --git a/frontend/e2e/check.mjs b/frontend/e2e/check.mjs
+index 79cf738..d3a156d 100644
+--- a/frontend/e2e/check.mjs
++++ b/frontend/e2e/check.mjs
+@@ -137,6 +137,12 @@ log(await p.getByRole('dialog').locator('button').count() > 1, '历史版本有
+ await p.keyboard.press('F9'); await p.waitForTimeout(500)
+ log(await p.getByText('退出演示').count() === 1 && !(await p.locator('header').count()), '演示模式'); await p.keyboard.press('F9'); await p.waitForTimeout(400)
+ await p.keyboard.press('Alt+t'); await p.waitForTimeout(400); log(await p.locator('article').count() > 0, 'Alt+T 切换教学模式'); await p.keyboard.press('Alt+t')
++await p.keyboard.press('Alt+1'); await p.waitForTimeout(400); await p.getByRole('radio', { name: /系数/ }).first().click(); await p.waitForTimeout(800)
++await p.keyboard.press('Alt+8'); await p.waitForTimeout(1200)
++await p.locator('aside').getByLabel(/截止频率/).fill('2').catch(async () => p.locator('aside input[placeholder=不限]').first().fill('2')); await p.keyboard.press('Enter'); await p.waitForTimeout(1500)
++log(await p.locator('aside').getByText('指标无法满足').count() === 0, '给出截止频率后校正可行')
++await p.getByRole('button', { name: /并入系统/ }).click(); await p.waitForTimeout(1200)
++log(await p.getByRole('heading', { name: '时域分析' }).count() + await p.getByText('已将校正装置并入').count() > 0, '系数输入方式下并入校正装置')
+ await p.getByLabel('切换到深色主题').click(); log(await p.evaluate(() => document.documentElement.dataset.theme) === 'dark', '深色主题')
+ log(!p.errs.length, '主流程无控制台错误', p.errs.join(' | '))
+ await b.close()
+diff --git a/frontend/package.json b/frontend/package.json
+index 78c8dbf..6a6a65c 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "controllab-frontend",
+   "private": true,
+-  "version": "1.0.1",
++  "version": "1.0.2",
+   "type": "module",
+   "scripts": {
+     "dev": "vite",
+diff --git a/frontend/src/modules/comp.tsx b/frontend/src/modules/comp.tsx
+index 98aedb0..0e09824 100644
+--- a/frontend/src/modules/comp.tsx
++++ b/frontend/src/modules/comp.tsx
+@@ -78,11 +78,9 @@ export default function CompModule() {
+   const q = p.comp
+   const so = (x: any, key?: string) => up({ comp: x }, key)
+   const apply = () => {
+-    const s = p.system
+     if (!d?.gcExpr) return
+-    const base = s.mode === 'expr' ? s.expr : s.mode === 'coeff' ? null : null
+-    if (!base) return toast('error', '请先在传递函数编辑器中切换到表达式模式')
+-    up({ system: { expr: `${d.gcExpr}*(${base})` } })
++    const base = p.system.mode === 'expr' ? p.system.expr.replace(/^.*=/, '') : d.gExpr
++    up({ system: { mode: 'expr', expr: `${d.gcExpr}*(${base})` } })
+     toast('ok', '已将校正装置并入开环传递函数，可用撤销恢复')
+     go('time')
+   }
+@@ -126,7 +124,7 @@ export default function CompModule() {
+             {d && !d.feasible && (/不需要|无需/.test(d.reason) ? <Notice><strong>无需此校正。</strong>{d.reason}</Notice> : <Notice tone="bad"><strong>指标无法满足。</strong>{d.reason}</Notice>)}
+             {d?.feasible && (
+               <>
+-                <div className="text-sm">{NAME[d.method]}</div>
++                <div className="text-sm">{d.params?.stages === 2 ? '两级' : ''}{NAME[d.method]}</div>
+                 <Tex block tex={`G_c(s)=${d.gc}`} />
+                 {d.checks.map((x: any) => (
+                   <div key={x.name} className="flex items-center gap-2 text-sm">
+diff --git a/frontend/src/modules/help.tsx b/frontend/src/modules/help.tsx
+index e573be0..4cd27c9 100644
+--- a/frontend/src/modules/help.tsx
++++ b/frontend/src/modules/help.tsx
+@@ -61,7 +61,7 @@ const DOCS: [string, ReactNode][] = [
+     <P>{String.raw`“临界比例度法”按齐格勒-尼科尔斯公式整定，对象必须存在临界增益。“ITAE 寻优”以误差积分指标数值搜索，适用于大多数能被稳定的对象。`}</P>
+   </>],
+   ['串联校正', <>
+-    <P>{String.raw`填写相位裕度、截止频率、幅值裕度和稳态误差要求，选择超前、滞后或滞后-超前。软件按教材的频率法步骤设计，并重新计算校正后的全部指标。`}</P>
++    <P>{String.raw`填写相位裕度、截止频率、幅值裕度和稳态误差要求，选择超前、滞后或滞后-超前。软件按教材的频率法步骤设计，并重新计算校正后的全部指标。单级超前不够时自动改用两级；给出截止频率要求而开环增益偏低时，会同时确定附加增益。`}</P>
+     <P>{String.raw`指标不能满足时，会说明是哪一步出了问题以及可以怎样调整，不会给出不合格的“结果”。`}</P>
+   </>],
+   ['3D 物理实验室', <>
+diff --git a/frontend/src/modules/pid.tsx b/frontend/src/modules/pid.tsx
+index 2fb855e..2dd2a83 100644
+--- a/frontend/src/modules/pid.tsx
++++ b/frontend/src/modules/pid.tsx
+@@ -138,7 +138,7 @@ export default function PidModule() {
+             {r0 && (
+               <>
+                 <StabilityRow s={r0.stability} />
+-                {r0.stability.state === 'unstable' && <Notice tone="warn">闭环不稳定，响应发散，超调量和调节时间没有意义。</Notice>}
++                {r0.stability.state === 'unstable' && <Notice tone="warn">闭环不稳定，响应发散，超调量、调节时间和稳态误差没有意义。</Notice>}
+                 {o.reference === 'step' && r0.stability.state !== 'unstable' && (
+                   <>
+                     <Metric name="超调量 σ%" value={fmt(m.overshoot)} unit="%" />
+@@ -146,9 +146,9 @@ export default function PidModule() {
+                     <Metric name={`调节时间 ts（±${o.band * 100}%）`} value={m.settling == null ? '仿真时段内未进入' : fmt(m.settling)} unit={m.settling == null ? undefined : 's'} />
+                   </>
+                 )}
+-                <Metric name="末段平均误差 ess" value={fmt(m.ess)} />
++                {r0.stability.state !== 'unstable' && <Metric name="末段平均误差 ess" value={fmt(m.ess)} />}
+                 <Metric name="控制量范围" value={`${fmt(m.umin, 3)} ～ ${fmt(m.umax, 3)}`} />
+-                <Metric name="ITAE" value={fmt(m.itae)} />
++                {r0.stability.state !== 'unstable' && <Metric name="ITAE" value={fmt(m.itae)} />}
+                 {o.disturbance_on && <Metric name="扰动最大偏差" value={fmt(m.dev)} />}
+                 {o.disturbance_on && <Metric name="扰动恢复时间" value={m.recover == null ? '未恢复' : fmt(m.recover)} unit={m.recover == null ? undefined : 's'} />}
+                 <div className="py-1 text-sm"><div className="text-xs text-ink3">闭环极点</div><RootList roots={r0.poles} /></div>

@@ -1,0 +1,25 @@
+commit 72f869fbc108bb03cc00159002ceb86f72b139fb
+Date: 2026-12-22T08:22:18+00:00
+
+test: 端到端检查等待首次计算完成
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GhTnpBpiqFecARdZTaDhE8
+
+---
+ frontend/e2e/check.mjs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/frontend/e2e/check.mjs b/frontend/e2e/check.mjs
+index 64e60e5..dd621b7 100644
+--- a/frontend/e2e/check.mjs
++++ b/frontend/e2e/check.mjs
+@@ -84,7 +84,7 @@ await p.waitForTimeout(1000)
+ const kIn = p.locator('aside').getByLabel('K', { exact: true }).first()
+ await kIn.fill('29')
+ await kIn.press('Enter')
+-await p.waitForTimeout(1000)
++await p.locator('aside').getByText(/30/).first().waitFor({ timeout: 8000 }).catch(() => {}) // 刚启动时首次计算较慢
+ log((await p.locator('aside').textContent()).includes('0 < K < 30') || /30/.test(await p.locator('aside').textContent()), '根轨迹给出临界增益 30')
+ await kIn.fill('31'); await kIn.press('Enter'); await p.waitForTimeout(900)
+ log((await p.locator('aside').textContent()).includes('不稳定'), 'K=31 判为不稳定')
