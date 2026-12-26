@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="ControlLab 控制系统交互式仿真实验室" />
+    <title>ControlLab 控制系统交互式仿真实验室</title>
+    <script>
+      try {
+        var u = JSON.parse(localStorage.getItem('controllab-ui') || '{}').state || {}
+        var d = u.theme === 'dark' || (u.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.dataset.theme = d ? 'dark' : 'light'
+      } catch (e) {}
+    </script>
+    <script type="module" crossorigin src="/assets/index-DplWU_TZ.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-B3j-PKYH.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    <div id="print-root"></div>
+  </body>
+</html>
