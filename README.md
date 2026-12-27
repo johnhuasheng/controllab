@@ -1,3 +1,23 @@
+# ControlLab 自动控制实验室
+
+在本地浏览器中建立控制系统，结合时域响应、频域分析和根轨迹观察模型与控制参数怎样影响稳定性。
+
+[手机与电脑浏览](https://johnhuasheng.github.io/project-gallery/controllab/) · [作品目录](https://johnhuasheng.github.io/project-gallery/)
+
+## 从这里开始
+
+- [使用说明](https://github.com/johnhuasheng/controllab/blob/main/docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md)
+- [计算后端](https://github.com/johnhuasheng/controllab/tree/main/backend)
+- [交互界面](https://github.com/johnhuasheng/controllab/tree/main/frontend)
+
+手机可阅读说明并查看项目资料。完整功能需要在电脑上安装依赖或连接相应设备。
+
+[MIT 许可](./LICENSE) · MIT 仅适用于 johnhuasheng 有权许可的原创程序代码。第三方代码、教程与示例、课程文档、数据、模型、硬件设计、字体和影音图片均保留各自权利及原许可。
+
+---
+
+## 原项目文档
+
 # ControlLab 控制系统交互式仿真实验室
 
 自动控制原理的仿真与教学软件。在本机运行，用浏览器显示界面，不需要账号和付费接口，安装后可以完全离线使用。
